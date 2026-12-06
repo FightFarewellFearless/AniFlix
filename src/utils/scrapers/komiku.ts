@@ -210,7 +210,7 @@ export async function getKomikuReading(url: string, signal?: AbortSignal): Promi
     const releaseDate = $('time[property="datePublished"]').text().trim() || 'Data tidak tersedia';
     const comicImages = $('div#Baca_Komik img')
       .map((_i, el) => {
-        return $(el).attr('src');
+        return $(el).attr('data-src');
       })
       .toArray();
     const nextChapter = normalizeUrl(
