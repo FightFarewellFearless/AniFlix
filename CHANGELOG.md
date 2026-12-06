@@ -1,3 +1,6 @@
+# v2.2.0-LTS_JS-16 (06-Desember-2026)
+## Diperbaiki
+- [Komiku] Gambar pada komiku
 # v2.2.0-LTS_JS-15 (22-November-2026)
 ## Ditingkatkan
 - [Film] Verifikasi video player ditingkatkan
