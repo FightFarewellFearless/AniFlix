@@ -1,3 +1,6 @@
+# v2.2.0-LTS_JS-17 (10-Desember-2026)
+## Diperbaiki
+- [Novel] Data Novel
 # v2.2.0-LTS_JS-16 (06-Desember-2026)
 ## Diperbaiki
 - [Komiku] Gambar pada komiku
