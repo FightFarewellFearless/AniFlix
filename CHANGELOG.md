@@ -1,3 +1,6 @@
+# v2.2.0-LTS_JS-18 (13-Desember-2026)
+## Diperbaiki
+- [Film] Perubahan domain
 # v2.2.0-LTS_JS-17 (10-Desember-2026)
 ## Diperbaiki
 - [Novel] Data Novel
