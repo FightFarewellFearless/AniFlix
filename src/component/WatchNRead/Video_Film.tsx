@@ -486,6 +486,7 @@ function Video_Film(props: Props) {
           claimExpiresAt: data.claimExpiresAt,
           expiresTokenAt: data.expiresTokenAt,
           didCookie: data.didCookie,
+          authCookie: data.authCookie,
         }),
       ).toString('hex')}`,
     ).catch(err => {
@@ -551,7 +552,28 @@ function Video_Film(props: Props) {
             streamingURL={
               serverMode === 'local'
                 ? `http://localhost:${STREAMING_MIDDLE_SERVER_PORT}/manifest?url=${encodeURIComponent(data.streamingLink)}&res=${encodeURIComponent(currentResolution)}`
-                : `https://vortexbridge.pirles.my.id/api/proxy-playlist/stream.m3u8?url=${encodeURIComponent(data.streamingLink)}&res=${encodeURIComponent(currentResolution)}&redeemUrl=${data.redeemUrl}&claim=${data.claim}&renewalToken=${data.renewalToken}&claimExpiresAt=${data.claimExpiresAt}&expiresTokenAt=${data.expiresTokenAt}&didCookie=${data.didCookie}`
+                : (() => {
+                    const params = [
+                      `url=${encodeURIComponent(data.streamingLink)}`,
+                      `res=${encodeURIComponent(currentResolution)}`,
+                      data.redeemUrl ? `redeemUrl=${encodeURIComponent(data.redeemUrl)}` : '',
+                      data.claim ? `claim=${encodeURIComponent(data.claim)}` : '',
+                      data.renewalToken
+                        ? `renewalToken=${encodeURIComponent(data.renewalToken)}`
+                        : '',
+                      data.claimExpiresAt
+                        ? `claimExpiresAt=${encodeURIComponent(String(data.claimExpiresAt))}`
+                        : '',
+                      data.expiresTokenAt
+                        ? `expiresTokenAt=${encodeURIComponent(String(data.expiresTokenAt))}`
+                        : '',
+                      data.didCookie ? `didCookie=${encodeURIComponent(data.didCookie)}` : '',
+                      data.authCookie ? `authCookie=${encodeURIComponent(data.authCookie)}` : '',
+                    ]
+                      .filter(Boolean)
+                      .join('&');
+                    return `https://vortexbridge.pirles.my.id/api/proxy-playlist/stream.m3u8?${params}`;
+                  })()
             }
             isHls={true}
             subtitleURL={data.subtitleLink}

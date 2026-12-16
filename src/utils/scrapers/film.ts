@@ -1,9 +1,12 @@
 import { Datum, Datum2, HomepageApiResponse } from './filmTypes/homepage';
 import { LatestMoviesResponse } from './filmTypes/latestMovies';
 
+import { Buffer } from 'buffer';
+import CryptoJS from 'crypto-js';
 import { fetch as expoFetch } from 'expo/fetch';
+import SQLiteKV from 'expo-sqlite/kv-store';
 
-import CookieManager from '@preeternal/react-native-cookie-manager';
+import CookieManager, { type Cookies } from '@preeternal/react-native-cookie-manager';
 import deviceUserAgent, { userAgentSEC } from '@utils/deviceUserAgent';
 import React from 'react';
 import { IncomingMessage, ServerResponse } from 'react-native-nitro-http-server';
@@ -298,19 +301,471 @@ export const __ALIAS = 'idlix';
 export const FILM_DOMAIN = 'z4.idlixku.com';
 export const FILM_BASE_URL = 'https://' + FILM_DOMAIN;
 const BASE_URL = FILM_BASE_URL;
+
+const AUTH_CLIENT_VERSION = '1.9.1';
+const AUTH_CREDENTIALS = {
+  identifier: 'notarealnamehuh1@proton.me',
+  password: 'fryraja321',
+} as const;
+
+const INITIAL_AUTH_SEED = {
+  refresh_token: 'GsfeONS2a7b2EiYhmh_UPvUZ0yPrNQPrIFqNNrSdz6k',
+  refresh_recovery: '0Za_kwMYutWvWHTn4liLrxbMJKO5sPMwpNoI_DQPxm8',
+  access_token:
+    'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIwZGZkMTdkOS0xMGNlLTQzNWQtODNmNC03YWRmYTk4ZDA0YmMiLCJlbWFpbCI6Im5vdGFyZWFsbmFtZWh1aDFAcHJvdG9uLm1lIiwidXNlcm5hbWUiOiJub3RhcmVhIiwicm9sZSI6InVzZXIiLCJ0diI6MCwiaXNzIjoibm9icmFuZC1hcGkiLCJhdWQiOiJub2JyYW5kLXdlYiIsImV4cCI6MTc5NzMxMzk4MSwiaWF0IjoxNzk3MzEzMDgxfQ.5komOlmzwwKz7bhh-ZDxpz4GoDeS7t6eryRlnrGg3P8',
+  has_access: '1',
+  has_session: '1',
+  sessionEpoch: 'v1:91cb7512d6cf4619b78d7b2a616d040e',
+} as const;
+
+const NB_AUTH_SESSION_EPOCH_KEY = 'nb:auth:session-epoch:v1';
+const NB_AUTH_REFRESH_RECOVERY_KEY = 'nb:auth:refresh-recovery:v1';
+const NB_AUTH_SEEDED_KEY = 'nb:auth:seeded:v1';
+const NB_AUTH_CLIENT_FP_KEY = 'nb:auth:client-fp:v1';
+const REFRESH_RECOVERY_RE = /^[A-Za-z0-9_-]{32,128}$/;
+
+type RefreshResult = {
+  ok: boolean;
+  status?: number;
+  transient?: boolean;
+  terminal?: boolean;
+  race?: boolean;
+  user?: unknown;
+};
+
+let serverTimeOffsetMs = 0;
+let cachedSessionEpoch: string | null = null;
+let cachedRefreshRecovery: string | null = null;
+let cachedClientFp: string | null = null;
+let seedPromise: Promise<void> | null = null;
+let inFlightRefresh: Promise<RefreshResult> | null = null;
+let inFlightLogin: Promise<boolean> | null = null;
+
+function syncServerTime(dateHeader: string | null) {
+  if (!dateHeader) return;
+  const parsed = Date.parse(dateHeader);
+  if (Number.isFinite(parsed) && parsed >= 0) {
+    serverTimeOffsetMs = parsed - Date.now();
+  }
+}
+
+function getServerNowMs(): number {
+  return Date.now() + serverTimeOffsetMs;
+}
+
+function generateRandomHex(bytes = 16): string {
+  return CryptoJS.lib.WordArray.random(bytes).toString(CryptoJS.enc.Hex);
+}
+
+async function getClientFingerprint(): Promise<string> {
+  if (cachedClientFp) return cachedClientFp;
+  try {
+    const stored = await SQLiteKV.getItem(NB_AUTH_CLIENT_FP_KEY);
+    if (stored && /^[a-f0-9]{64}$/i.test(stored)) {
+      cachedClientFp = stored;
+      return stored;
+    }
+  } catch {}
+  const fp = CryptoJS.SHA256(`${deviceUserAgent}|${FILM_DOMAIN}`).toString(CryptoJS.enc.Hex);
+  cachedClientFp = fp;
+  try {
+    await SQLiteKV.setItem(NB_AUTH_CLIENT_FP_KEY, fp);
+  } catch {}
+  return fp;
+}
+
+async function getRefreshRecovery(): Promise<string> {
+  if (cachedRefreshRecovery && REFRESH_RECOVERY_RE.test(cachedRefreshRecovery)) {
+    return cachedRefreshRecovery;
+  }
+  try {
+    const stored = await SQLiteKV.getItem(NB_AUTH_REFRESH_RECOVERY_KEY);
+    if (stored && REFRESH_RECOVERY_RE.test(stored)) {
+      cachedRefreshRecovery = stored;
+      return stored;
+    }
+  } catch {}
+  const recovery = REFRESH_RECOVERY_RE.test(INITIAL_AUTH_SEED.refresh_recovery)
+    ? INITIAL_AUTH_SEED.refresh_recovery
+    : generateRandomHex(32);
+  cachedRefreshRecovery = recovery;
+  try {
+    await SQLiteKV.setItem(NB_AUTH_REFRESH_RECOVERY_KEY, recovery);
+  } catch {}
+  return recovery;
+}
+
+async function getSessionEpoch(): Promise<string> {
+  if (cachedSessionEpoch) return cachedSessionEpoch;
+  try {
+    const stored = await SQLiteKV.getItem(NB_AUTH_SESSION_EPOCH_KEY);
+    if (stored) {
+      cachedSessionEpoch = stored;
+      return stored;
+    }
+  } catch {}
+  cachedSessionEpoch = INITIAL_AUTH_SEED.sessionEpoch;
+  try {
+    await SQLiteKV.setItem(NB_AUTH_SESSION_EPOCH_KEY, cachedSessionEpoch);
+  } catch {}
+  return cachedSessionEpoch;
+}
+
+async function rotateSessionEpoch(): Promise<string> {
+  const next = `v1:${generateRandomHex(16)}`;
+  cachedSessionEpoch = next;
+  try {
+    await SQLiteKV.setItem(NB_AUTH_SESSION_EPOCH_KEY, next);
+  } catch {}
+  return next;
+}
+
+function parseJwtExp(token: string): number | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length < 2) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const payload = JSON.parse(Buffer.from(padded, 'base64').toString('utf8'));
+    return typeof payload?.exp === 'number' && Number.isFinite(payload.exp) ? payload.exp : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasSessionCookie(cookies: Cookies | null | undefined): boolean {
+  return Boolean(cookies?.has_session?.value || cookies?.refresh_token?.value);
+}
+
+function isAccessTokenValid(cookies: Cookies | null | undefined, leewaySeconds = 60): boolean {
+  const hasAccess = cookies?.has_access?.value;
+  const token = cookies?.access_token?.value;
+  if (!hasAccess && !token) return false;
+  if (token) {
+    const exp = parseJwtExp(token);
+    if (exp !== null) {
+      return exp > Math.floor(getServerNowMs() / 1000) + leewaySeconds;
+    }
+  }
+  return Boolean(hasAccess);
+}
+
+async function syncSetCookies(url: string, response: Response) {
+  const setCookie = response.headers.get('set-cookie');
+  if (setCookie) {
+    try {
+      await CookieManager.setFromResponse(url, setCookie);
+    } catch {}
+  }
+  try {
+    await CookieManager.flush();
+  } catch {}
+}
+
+async function clearAuthSessionCookies() {
+  for (const name of [
+    'has_session',
+    'has_access',
+    'access_token',
+    'refresh_token',
+    'refresh_recovery',
+  ]) {
+    try {
+      await CookieManager.clearByName(BASE_URL, name);
+    } catch {}
+  }
+  try {
+    await CookieManager.flush();
+  } catch {}
+}
+
+async function seedInitialAuthCookiesIfNeeded() {
+  if (seedPromise) return seedPromise;
+  seedPromise = (async () => {
+    try {
+      const alreadySeeded = await SQLiteKV.getItem(NB_AUTH_SEEDED_KEY);
+      if (alreadySeeded === '1') return;
+
+      const cookies = await CookieManager.get(BASE_URL).catch(() => ({}) as Cookies);
+      if (!cookies?.refresh_token?.value && !cookies?.has_session?.value) {
+        const exp = parseJwtExp(INITIAL_AUTH_SEED.access_token);
+        const accessExpires = exp ? new Date(exp * 1000).toISOString() : undefined;
+
+        await CookieManager.set(BASE_URL, {
+          name: 'refresh_token',
+          value: INITIAL_AUTH_SEED.refresh_token,
+          path: '/',
+          secure: true,
+          httpOnly: true,
+          sameSite: 'lax',
+        });
+        await CookieManager.set(BASE_URL, {
+          name: 'refresh_recovery',
+          value: INITIAL_AUTH_SEED.refresh_recovery,
+          path: '/',
+          secure: true,
+          httpOnly: true,
+          sameSite: 'lax',
+        });
+        await CookieManager.set(BASE_URL, {
+          name: 'access_token',
+          value: INITIAL_AUTH_SEED.access_token,
+          path: '/',
+          secure: true,
+          httpOnly: true,
+          sameSite: 'lax',
+          ...(accessExpires ? { expires: accessExpires } : {}),
+        });
+        await CookieManager.set(BASE_URL, {
+          name: 'has_access',
+          value: INITIAL_AUTH_SEED.has_access,
+          path: '/',
+          secure: true,
+          httpOnly: false,
+          sameSite: 'lax',
+          ...(accessExpires ? { expires: accessExpires } : {}),
+        });
+        await CookieManager.set(BASE_URL, {
+          name: 'has_session',
+          value: INITIAL_AUTH_SEED.has_session,
+          path: '/',
+          secure: true,
+          httpOnly: false,
+          sameSite: 'lax',
+        });
+        await CookieManager.flush();
+      }
+
+      const existingEpoch = await SQLiteKV.getItem(NB_AUTH_SESSION_EPOCH_KEY);
+      if (!existingEpoch) {
+        cachedSessionEpoch = INITIAL_AUTH_SEED.sessionEpoch;
+        await SQLiteKV.setItem(NB_AUTH_SESSION_EPOCH_KEY, INITIAL_AUTH_SEED.sessionEpoch);
+      }
+      const existingRecovery = await SQLiteKV.getItem(NB_AUTH_REFRESH_RECOVERY_KEY);
+      if (!existingRecovery) {
+        cachedRefreshRecovery = INITIAL_AUTH_SEED.refresh_recovery;
+        await SQLiteKV.setItem(NB_AUTH_REFRESH_RECOVERY_KEY, INITIAL_AUTH_SEED.refresh_recovery);
+      }
+      await SQLiteKV.setItem(NB_AUTH_SEEDED_KEY, '1');
+    } catch {}
+  })();
+  return seedPromise;
+}
+
+function buildAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+  return {
+    accept: '*/*',
+    'accept-language': 'en-US,en;q=0.9',
+    'cache-control': 'no-store',
+    'content-type': 'application/json',
+    origin: BASE_URL,
+    referer: BASE_URL + '/',
+    ...userAgentSEC,
+    'User-Agent': deviceUserAgent,
+    'X-Client-Version': AUTH_CLIENT_VERSION,
+    ...extra,
+  };
+}
+
+async function refreshAuthSession(): Promise<RefreshResult> {
+  if (inFlightRefresh) return inFlightRefresh;
+
+  inFlightRefresh = (async (): Promise<RefreshResult> => {
+    const refreshUrl = `${BASE_URL}/api/auth/refresh?bootstrap=0`;
+    const recovery = await getRefreshRecovery();
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
+
+    try {
+      const res = await fetch(refreshUrl, {
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+        signal: controller.signal,
+        headers: buildAuthHeaders({
+          'X-Refresh-Recovery': recovery,
+        }),
+      });
+
+      syncServerTime(res.headers.get('date'));
+      await syncSetCookies(refreshUrl, res);
+
+      if (res.ok) {
+        const body = await res.json().catch(() => ({}));
+        return { ok: true, status: res.status, ...body };
+      }
+
+      const body = await res.json().catch(() => ({}));
+
+      if (res.status === 409 && body?.code === 'REFRESH_RACE') {
+        const deadline = Date.now() + 2500;
+        for (const delay of [80, 160, 320, 640]) {
+          await new Promise(resolve => setTimeout(resolve, delay));
+          if (Date.now() >= deadline) break;
+          const meRes = await fetch(`${BASE_URL}/api/auth/me`, {
+            method: 'GET',
+            credentials: 'include',
+            cache: 'no-store',
+            headers: buildAuthHeaders(),
+          });
+          syncServerTime(meRes.headers.get('date'));
+          await syncSetCookies(`${BASE_URL}/api/auth/me`, meRes);
+          if (meRes.ok) {
+            const meBody = await meRes.json().catch(() => null);
+            if (meBody && typeof meBody === 'object' && 'user' in meBody) {
+              return { ok: true, status: 200, race: true, user: meBody.user };
+            }
+          } else if (meRes.status !== 401) {
+            return { ok: false, status: meRes.status, transient: true, race: true };
+          }
+        }
+        return { ok: false, status: 409, transient: true, race: true };
+      }
+
+      if (res.status === 401 && body?.code === 'REFRESH_TERMINAL') {
+        await clearAuthSessionCookies();
+        await rotateSessionEpoch();
+        return { ok: false, status: 401, transient: false, terminal: true };
+      }
+
+      return { ok: false, status: res.status, transient: true, terminal: false };
+    } catch {
+      return { ok: false, transient: true, terminal: false };
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  })().finally(() => {
+    inFlightRefresh = null;
+  });
+
+  return inFlightRefresh;
+}
+
+async function loginFilmAccount(replaceExistingSessions = false): Promise<boolean> {
+  if (!replaceExistingSessions && inFlightLogin) return inFlightLogin;
+
+  const runLogin = async (replaceSessions: boolean): Promise<boolean> => {
+    const loginUrl = `${BASE_URL}/api/auth/login`;
+    const fp = await getClientFingerprint();
+    const res = await fetch(loginUrl, {
+      method: 'POST',
+      credentials: 'include',
+      cache: 'no-store',
+      headers: buildAuthHeaders({
+        'X-Client-Fp': fp,
+      }),
+      body: JSON.stringify({
+        identifier: AUTH_CREDENTIALS.identifier,
+        password: AUTH_CREDENTIALS.password,
+        ...(replaceSessions ? { replaceExistingSessions: true } : {}),
+      }),
+    });
+
+    syncServerTime(res.headers.get('date'));
+    await syncSetCookies(loginUrl, res);
+
+    if (res.ok) {
+      await rotateSessionEpoch();
+      return true;
+    }
+
+    const body = await res.json().catch(() => null);
+    if (body?.code === 'AUTH_DEVICE_LIMIT_REACHED' && !replaceSessions) {
+      return runLogin(true);
+    }
+
+    return false;
+  };
+
+  if (replaceExistingSessions) {
+    return runLogin(true);
+  }
+
+  inFlightLogin = runLogin(false).finally(() => {
+    inFlightLogin = null;
+  });
+
+  return inFlightLogin;
+}
+
+async function ensureFilmAuthSession(forceRefresh = false): Promise<boolean> {
+  await seedInitialAuthCookiesIfNeeded();
+  await getSessionEpoch();
+
+  const cookies = await CookieManager.get(BASE_URL).catch(() => ({}) as Cookies);
+  if (!forceRefresh && hasSessionCookie(cookies) && isAccessTokenValid(cookies)) {
+    return true;
+  }
+
+  if (hasSessionCookie(cookies)) {
+    const refreshed = await refreshAuthSession();
+    if (refreshed.ok) return true;
+    if (refreshed.terminal || refreshed.status === 401) {
+      return loginFilmAccount();
+    }
+    return false;
+  }
+
+  return loginFilmAccount();
+}
+
+async function getFilmMe(signal?: AbortSignal): Promise<any> {
+  await ensureFilmAuthSession();
+  const meUrl = `${BASE_URL}/api/auth/me`;
+  let res = await fetch(meUrl, {
+    method: 'GET',
+    credentials: 'include',
+    cache: 'no-store',
+    signal,
+    headers: buildAuthHeaders(),
+  });
+  syncServerTime(res.headers.get('date'));
+  await syncSetCookies(meUrl, res);
+
+  if (res.status === 401) {
+    const renewed = await ensureFilmAuthSession(true);
+    if (renewed) {
+      res = await fetch(meUrl, {
+        method: 'GET',
+        credentials: 'include',
+        cache: 'no-store',
+        signal,
+        headers: buildAuthHeaders(),
+      });
+      syncServerTime(res.headers.get('date'));
+      await syncSetCookies(meUrl, res);
+    }
+  }
+
+  if (!res.ok) {
+    throw new Error(`Failed to fetch account info (${res.status})`);
+  }
+  return res.json();
+}
+
 function fetchPage(
   url: string,
-  opt?: RequestInit & { asJson?: false; autoCaptcha?: boolean },
+  opt?: RequestInit & { asJson?: false; autoCaptcha?: boolean; _retried?: boolean },
 ): Promise<string>;
 function fetchPage(
   url: string,
-  opt?: RequestInit & { asJson: true; autoCaptcha?: boolean },
+  opt?: RequestInit & { asJson: true; autoCaptcha?: boolean; _retried?: boolean },
 ): Promise<any>;
 async function fetchPage(
   url: string,
-  opt?: RequestInit & { asJson?: boolean; autoCaptcha?: boolean },
-) {
+  opt?: RequestInit & { asJson?: boolean; autoCaptcha?: boolean; _retried?: boolean },
+): Promise<any> {
+  const { headers: optHeaders, asJson = false, autoCaptcha, _retried, ...restOpt } = opt ?? {};
+  const isFilmOrigin = url.startsWith(BASE_URL);
+  const isFilmApi = url.startsWith(`${BASE_URL}/api/`) && !url.startsWith(`${BASE_URL}/api/auth/`);
+
+  if (isFilmApi && !_retried) {
+    await ensureFilmAuthSession().catch(() => false);
+  }
+
   const response = await fetch(url, {
+    ...restOpt,
+    credentials: isFilmOrigin ? 'include' : restOpt.credentials,
     headers: {
       accept: '*/*',
       'accept-language': 'en-US,en;q=0.9',
@@ -321,13 +776,21 @@ async function fetchPage(
       ...userAgentSEC,
       'upgrade-insecure-requests': '1',
       'User-Agent': deviceUserAgent,
-      ...opt?.headers,
+      ...optHeaders,
     },
-    ...opt,
   });
-  const asJson = opt?.asJson ?? false;
+
+  syncServerTime(response.headers.get('date'));
+
+  if (isFilmApi && response.status === 401 && !_retried) {
+    const renewed = await ensureFilmAuthSession(true).catch(() => false);
+    if (renewed) {
+      return fetchPage(url, { ...(opt as any), _retried: true });
+    }
+  }
+
   if (response.status === 403) {
-    if (opt?.autoCaptcha !== false) setWebViewOpen.openWebViewCF(true, url);
+    if (autoCaptcha !== false) setWebViewOpen.openWebViewCF(true, url);
     throw new Error('Silahkan selesaikan captcha');
   }
   return await (asJson ? response.json() : response.text());
@@ -615,9 +1078,30 @@ type FilmDetail_Stream = {
   claimExpiresAt: number;
   expiresTokenAt: number;
   didCookie?: string;
+  authCookie?: string;
 };
 type FilmDetails = FilmDetails_Detail | FilmDetail_Stream;
 type PossibleAPIResponse = SeriesDetailsResponse | SeriesEpisodeResponse | FilmMovieDetailsResponse;
+
+async function getFilmAuthCookieHeader(): Promise<string | undefined> {
+  const cookies = await CookieManager.get(BASE_URL).catch(() => ({}) as Cookies);
+  const order = [
+    'did',
+    'access_token',
+    'refresh_token',
+    'refresh_recovery',
+    'has_access',
+    'has_session',
+  ] as const;
+  const parts: string[] = [];
+  for (const name of order) {
+    const val = cookies?.[name]?.value;
+    if (val) {
+      parts.push(`${name}=${val}`);
+    }
+  }
+  return parts.length > 0 ? parts.join('; ') : undefined;
+}
 
 async function getFilmDetails(
   filmUrl: string,
@@ -718,6 +1202,7 @@ async function getFilmDetails(
       claimExpiresAt: claimApi.claimExpiresAt,
       expiresTokenAt: redeemApi.expiresAt,
       didCookie: (await CookieManager.get(BASE_URL))?.did?.value,
+      authCookie: await getFilmAuthCookieHeader(),
     };
   }
 
@@ -786,6 +1271,7 @@ async function getFilmDetails(
     claimExpiresAt: claimApi.claimExpiresAt,
     expiresTokenAt: redeemApi.expiresAt,
     didCookie: (await CookieManager.get(BASE_URL))?.did?.value,
+    authCookie: await getFilmAuthCookieHeader(),
   };
 }
 
@@ -794,6 +1280,7 @@ async function claimSession(
   signal?: AbortSignal,
   presetVerificationToken?: string,
 ): Promise<ClaimApi> {
+  await ensureFilmAuthSession().catch(() => false);
   const verification = playInfo.verification;
   let presetToken = presetVerificationToken;
 
@@ -814,6 +1301,7 @@ async function claimSession(
 
     const response = await fetch(BASE_URL + '/api/watch/session/claim', {
       method: 'POST',
+      credentials: 'include',
       signal,
       headers: {
         accept: '*/*',
@@ -832,6 +1320,13 @@ async function claimSession(
         ...(verificationToken ? { verificationToken } : {}),
       }),
     });
+
+    syncServerTime(response.headers.get('date'));
+
+    if (response.status === 401 && attempt === 0) {
+      await ensureFilmAuthSession(true).catch(() => false);
+      continue;
+    }
 
     if (response.ok) {
       return (await response.json()) as ClaimApi;
@@ -1139,12 +1634,16 @@ export const middleServerCallback = async (
 };
 
 export {
+  ensureFilmAuthSession,
   filterManifestByResolution,
   getFilmDetails,
+  getFilmMe,
   getFilmSeasonDetails,
   getHomepage,
   getLatestMovies,
   getLatestSeries,
+  loginFilmAccount,
+  refreshAuthSession,
   rewriteManifestToLocalProxy,
   searchFilm,
 };

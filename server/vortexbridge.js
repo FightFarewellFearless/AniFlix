@@ -146,6 +146,104 @@ const MAP_CACHE = new Map();
 const httpAgent = new http.Agent({ keepAlive: true });
 const httpsAgent = new https.Agent({ keepAlive: true });
 
+function extractStreamToken(urlStr) {
+  if (!urlStr) return null;
+  try {
+    return new URL(urlStr).searchParams.get('t');
+  } catch {
+    return null;
+  }
+}
+
+function getBaseOrigin(redeemUrl) {
+  if (redeemUrl && redeemUrl.startsWith('http')) {
+    try {
+      return new URL(redeemUrl).origin;
+    } catch {}
+  }
+  return 'https://z4.idlixku.com';
+}
+
+function getStreamHeaders(baseOrigin, extra = {}) {
+  const origin = baseOrigin || 'https://z4.idlixku.com';
+  return {
+    Origin: origin,
+    Referer: `${origin}/`,
+    Accept: '*/*',
+    'Cache-Control': 'no-store',
+    'User-Agent': USER_AGENT,
+    ...extra,
+  };
+}
+
+function buildCookieHeader(didCookie, authCookie) {
+  if (authCookie) {
+    if (didCookie && !/(?:^|;\s*)did=/.test(authCookie)) {
+      return `did=${didCookie}; ${authCookie}`;
+    }
+    return authCookie;
+  }
+  return didCookie ? `did=${didCookie}` : '';
+}
+
+function mergeSetCookiesIntoCookieHeader(existingCookieHeader, setCookieHeaders) {
+  const map = new Map();
+  if (existingCookieHeader) {
+    for (const part of String(existingCookieHeader).split(';')) {
+      const idx = part.indexOf('=');
+      if (idx > 0) {
+        const name = part.slice(0, idx).trim();
+        const val = part.slice(idx + 1).trim();
+        if (name) map.set(name, val);
+      }
+    }
+  }
+  const list = Array.isArray(setCookieHeaders)
+    ? setCookieHeaders
+    : setCookieHeaders
+      ? [setCookieHeaders]
+      : [];
+  for (const raw of list) {
+    const firstPart = String(raw).split(';')[0];
+    const idx = firstPart.indexOf('=');
+    if (idx > 0) {
+      const name = firstPart.slice(0, idx).trim();
+      const val = firstPart.slice(idx + 1).trim();
+      if (name) map.set(name, val);
+    }
+  }
+  return Array.from(map.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
+async function refreshUpstreamAuth(baseOrigin, cookieHeader) {
+  if (!cookieHeader) return null;
+  try {
+    gotScraping ??= (await import('got-scraping')).gotScraping;
+    const response = await gotScraping.post(`${baseOrigin}/api/auth/refresh?bootstrap=0`, {
+      headers: {
+        Referer: `${baseOrigin}/`,
+        Origin: baseOrigin,
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+        'X-Client-Version': '1.9.1',
+        Cookie: cookieHeader,
+      },
+      responseType: 'json',
+      throwHttpErrors: false,
+    });
+    const setCookies = response.headers?.['set-cookie'];
+    if (response.statusCode >= 200 && response.statusCode < 300 && setCookies) {
+      return mergeSetCookiesIntoCookieHeader(cookieHeader, setCookies);
+    }
+    return null;
+  } catch (e) {
+    debugLog('❌ Upstream auth refresh failed:', e.message);
+    return null;
+  }
+}
+
 async function getOrRotateToken(
   claim,
   redeemUrl,
@@ -153,6 +251,9 @@ async function getOrRotateToken(
   renewalToken,
   claimExpiresAt,
   didCookie,
+  authCookie,
+  initialUrl,
+  forceRotate = false,
 ) {
   if (!claim && !renewalToken) return null;
 
@@ -162,97 +263,178 @@ async function getOrRotateToken(
 
   if (!entry) {
     entry = {
-      token: null,
+      token: extractStreamToken(initialUrl),
       expiresTokenAt: expiresTokenAt ? Number(expiresTokenAt) : 0,
       claim: claim || null,
       claimExpiresAt: claimExpiresAt ? Number(claimExpiresAt) : 0,
       renewalToken: renewalToken || null,
       redeemUrl: redeemUrl || null,
+      authCookie: authCookie || null,
+      inFlight: null,
     };
     TOKEN_STORAGE.set(storageKey, entry);
+  } else {
+    if (authCookie && !entry.authCookie) entry.authCookie = authCookie;
+    if (!entry.token && initialUrl) entry.token = extractStreamToken(initialUrl);
   }
 
-  gotScraping ??= (await import('got-scraping')).gotScraping;
-
-  let baseOrigin = 'https://z4.idlixku.com';
-  if (entry.redeemUrl && entry.redeemUrl.startsWith('http')) {
-    baseOrigin = new URL(entry.redeemUrl).origin;
+  if (forceRotate) {
+    entry.expiresTokenAt = 0;
   }
 
-  // TAHAP 1: Refresh Claim jika Claim mendekati kadaluarsa (<= 60s)
-  if (entry.renewalToken && (!entry.claimExpiresAt || entry.claimExpiresAt < now + 60)) {
-    debugLog('🔄 Claim expired or close to expiration. Refreshing claim via renewalToken...');
-    try {
-      const refreshEndpoint = `${baseOrigin}/api/watch/session/refresh-claim`;
-      const response = await gotScraping.post(refreshEndpoint, {
-        json: { renewalToken: entry.renewalToken },
-        headers: {
-          Referer: `${baseOrigin}/`,
-          Origin: baseOrigin,
-          'Content-Type': 'application/json',
-          Cookie: didCookie ? `did=${didCookie}` : '',
-        },
-        responseType: 'json',
-      });
-
-      const resBody = response.body;
-      debugLog('📩 Refresh Claim Body:', JSON.stringify(resBody));
-
-      if (resBody && resBody.claim) {
-        entry.claim = resBody.claim;
-        if (resBody.claimExpiresAt) entry.claimExpiresAt = Number(resBody.claimExpiresAt);
-        if (resBody.renewalToken) entry.renewalToken = resBody.renewalToken;
-        if (resBody.redeemUrl) entry.redeemUrl = resBody.redeemUrl;
-        debugLog(`✅ Claim Refreshed! Valid until Unix: ${entry.claimExpiresAt}`);
-      }
-    } catch (e) {
-      console.error('❌ Refresh Claim Failed:', e.message);
-    }
+  if (entry.inFlight) {
+    return entry.inFlight;
   }
 
-  // TAHAP 2: Redeem Token streaming (t=) jika token stream kadaluarsa (<= 30s)
-  if (entry.claim && (!entry.token || entry.expiresTokenAt < now + 30)) {
-    debugLog('🔄 Stream token expired or close to expiration. Redeeming via claim...');
-    try {
-      let targetRedeem = entry.redeemUrl || '/api/watch/session/redeem';
-      if (!targetRedeem.startsWith('http')) {
-        if (!targetRedeem.startsWith('/api/') && targetRedeem.startsWith('/watch/')) {
-          targetRedeem = '/api' + targetRedeem;
+  const runRotation = async () => {
+    gotScraping ??= (await import('got-scraping')).gotScraping;
+    const baseOrigin = getBaseOrigin(entry.redeemUrl);
+
+    // TAHAP 1: Refresh Claim jika Claim mendekati kadaluarsa (<= 60s)
+    if (entry.renewalToken && (!entry.claimExpiresAt || entry.claimExpiresAt < now + 60)) {
+      debugLog('🔄 Claim expired or close to expiration. Refreshing claim via renewalToken...');
+      try {
+        const refreshEndpoint = `${baseOrigin}/api/watch/session/refresh-claim`;
+        let cookieHeader = buildCookieHeader(didCookie, entry.authCookie);
+        let response = await gotScraping.post(refreshEndpoint, {
+          json: { renewalToken: entry.renewalToken },
+          headers: {
+            Referer: `${baseOrigin}/`,
+            Origin: baseOrigin,
+            'Content-Type': 'application/json',
+            ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+          },
+          responseType: 'json',
+          throwHttpErrors: false,
+        });
+
+        if (
+          response.statusCode === 401 &&
+          entry.authCookie &&
+          /(?:^|;\s*)refresh_token=/.test(entry.authCookie)
+        ) {
+          const updatedCookie = await refreshUpstreamAuth(baseOrigin, cookieHeader);
+          if (updatedCookie) {
+            entry.authCookie = updatedCookie;
+            cookieHeader = buildCookieHeader(didCookie, entry.authCookie);
+            response = await gotScraping.post(refreshEndpoint, {
+              json: { renewalToken: entry.renewalToken },
+              headers: {
+                Referer: `${baseOrigin}/`,
+                Origin: baseOrigin,
+                'Content-Type': 'application/json',
+                ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+              },
+              responseType: 'json',
+              throwHttpErrors: false,
+            });
+          }
         }
-        targetRedeem = `${baseOrigin}${targetRedeem.startsWith('/') ? '' : '/'}${targetRedeem}`;
-      }
 
-      const response = await gotScraping.post(targetRedeem, {
-        json: { claim: entry.claim, mode: 'browser' },
-        headers: {
-          Referer: `${baseOrigin}/`,
-          Origin: baseOrigin,
-          'Content-Type': 'application/json',
-          Cookie: didCookie ? `did=${didCookie}` : '',
-        },
-        responseType: 'json',
-      });
-
-      const resBody = response.body;
-      debugLog('📩 Redeem Body:', JSON.stringify(resBody));
-
-      if (resBody && resBody.url) {
-        const parsedUrl = new URL(resBody.url);
-        const newToken = parsedUrl.searchParams.get('t');
-        if (newToken) {
-          entry.token = newToken;
-          if (resBody.expiresAt) entry.expiresTokenAt = Number(resBody.expiresAt);
-          TOKEN_STORAGE.set(storageKey, entry);
-          if (entry.claim) TOKEN_STORAGE.set(entry.claim, entry);
-          debugLog(`✅ Stream Token Renewed! Expires at Unix: ${entry.expiresTokenAt}`);
+        if (response.headers?.['set-cookie']) {
+          entry.authCookie = mergeSetCookiesIntoCookieHeader(
+            entry.authCookie,
+            response.headers['set-cookie'],
+          );
         }
-      }
-    } catch (e) {
-      console.error('❌ Redeem Token Failed:', e.message);
-    }
-  }
 
-  return entry.token;
+        const resBody = response.body;
+        debugLog('📩 Refresh Claim Body:', JSON.stringify(resBody));
+
+        if (response.statusCode >= 200 && response.statusCode < 300 && resBody && resBody.claim) {
+          entry.claim = resBody.claim;
+          if (resBody.claimExpiresAt) entry.claimExpiresAt = Number(resBody.claimExpiresAt);
+          if (resBody.renewalToken) entry.renewalToken = resBody.renewalToken;
+          if (resBody.redeemUrl) entry.redeemUrl = resBody.redeemUrl;
+          debugLog(`✅ Claim Refreshed! Valid until Unix: ${entry.claimExpiresAt}`);
+        }
+      } catch (e) {
+        console.error('❌ Refresh Claim Failed:', e.message);
+      }
+    }
+
+    // TAHAP 2: Redeem Token streaming (t=) jika token stream kadaluarsa (<= 30s)
+    if (entry.claim && (!entry.token || entry.expiresTokenAt < now + 30)) {
+      debugLog('🔄 Stream token expired or close to expiration. Redeeming via claim...');
+      try {
+        let targetRedeem = entry.redeemUrl || '/api/watch/session/redeem';
+        if (!targetRedeem.startsWith('http')) {
+          if (!targetRedeem.startsWith('/api/') && targetRedeem.startsWith('/watch/')) {
+            targetRedeem = '/api' + targetRedeem;
+          }
+          targetRedeem = `${baseOrigin}${targetRedeem.startsWith('/') ? '' : '/'}${targetRedeem}`;
+        }
+
+        let cookieHeader = buildCookieHeader(didCookie, entry.authCookie);
+        let response = await gotScraping.post(targetRedeem, {
+          json: { claim: entry.claim, mode: 'browser' },
+          headers: {
+            Referer: `${baseOrigin}/`,
+            Origin: baseOrigin,
+            'Content-Type': 'application/json',
+            ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+          },
+          responseType: 'json',
+          throwHttpErrors: false,
+        });
+
+        if (
+          response.statusCode === 401 &&
+          entry.authCookie &&
+          /(?:^|;\s*)refresh_token=/.test(entry.authCookie)
+        ) {
+          const updatedCookie = await refreshUpstreamAuth(baseOrigin, cookieHeader);
+          if (updatedCookie) {
+            entry.authCookie = updatedCookie;
+            cookieHeader = buildCookieHeader(didCookie, entry.authCookie);
+            response = await gotScraping.post(targetRedeem, {
+              json: { claim: entry.claim, mode: 'browser' },
+              headers: {
+                Referer: `${baseOrigin}/`,
+                Origin: baseOrigin,
+                'Content-Type': 'application/json',
+                ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+              },
+              responseType: 'json',
+              throwHttpErrors: false,
+            });
+          }
+        }
+
+        if (response.headers?.['set-cookie']) {
+          entry.authCookie = mergeSetCookiesIntoCookieHeader(
+            entry.authCookie,
+            response.headers['set-cookie'],
+          );
+        }
+
+        const resBody = response.body;
+        debugLog('📩 Redeem Body:', JSON.stringify(resBody));
+
+        if (response.statusCode >= 200 && response.statusCode < 300 && resBody && resBody.url) {
+          const parsedUrl = new URL(resBody.url);
+          const newToken = parsedUrl.searchParams.get('t');
+          if (newToken) {
+            entry.token = newToken;
+            if (resBody.expiresAt) entry.expiresTokenAt = Number(resBody.expiresAt);
+            else if (resBody.expiresTokenAt) entry.expiresTokenAt = Number(resBody.expiresTokenAt);
+            TOKEN_STORAGE.set(storageKey, entry);
+            if (entry.claim) TOKEN_STORAGE.set(entry.claim, entry);
+            debugLog(`✅ Stream Token Renewed! Expires at Unix: ${entry.expiresTokenAt}`);
+          }
+        }
+      } catch (e) {
+        console.error('❌ Redeem Token Failed:', e.message);
+      }
+    }
+
+    return entry.token;
+  };
+
+  entry.inFlight = runRotation().finally(() => {
+    entry.inFlight = null;
+  });
+  return entry.inFlight;
 }
 
 function fetchWithRetry(url, options = {}, attempt = 1) {
@@ -277,6 +459,12 @@ function fetchWithRetry(url, options = {}, attempt = 1) {
 
         if (res.statusCode >= 400) {
           debugLog(`⚠️ WARNING: Status Code ${res.statusCode} from ${url}`);
+          if (options.throwOnHttpError) {
+            res.resume();
+            const err = new Error(`HTTP ${res.statusCode}`);
+            err.statusCode = res.statusCode;
+            return reject(err);
+          }
         }
 
         if (options.returnHeadersOnly) {
@@ -357,6 +545,7 @@ function rewriteManifestToLocalProxy(
   renewalToken,
   claimExpiresAt,
   didCookie,
+  authCookie,
 ) {
   const lines = data.split('\n');
   let result = '';
@@ -370,6 +559,7 @@ function rewriteManifestToLocalProxy(
     if (renewalToken) params += `&renewalToken=${encodeURIComponent(renewalToken)}`;
     if (claimExpiresAt) params += `&claimExpiresAt=${encodeURIComponent(claimExpiresAt)}`;
     if (didCookie) params += `&didCookie=${encodeURIComponent(didCookie)}`;
+    if (authCookie) params += `&authCookie=${encodeURIComponent(authCookie)}`;
     return params;
   };
 
@@ -435,8 +625,8 @@ function parseMasterVariants(content, masterUrl) {
   return variants;
 }
 
-async function getChildPlaylist(masterUrl, targetRes) {
-  const manifest = await fetchWithRetry(masterUrl);
+async function getChildPlaylist(masterUrl, targetRes, baseOrigin = 'https://z4.idlixku.com') {
+  const manifest = await fetchWithRetry(masterUrl, { headers: getStreamHeaders(baseOrigin) });
   const token = new URL(masterUrl).searchParams.get('t');
   const variants = parseMasterVariants(manifest, masterUrl);
 
@@ -449,7 +639,7 @@ async function getChildPlaylist(masterUrl, targetRes) {
     childUrl = syncToken(masterUrl, token);
   }
 
-  const content = await fetchWithRetry(childUrl);
+  const content = await fetchWithRetry(childUrl, { headers: getStreamHeaders(baseOrigin) });
   return { url: childUrl, content, token };
 }
 
@@ -467,14 +657,18 @@ function parseSegments(content, playlistUrl, token) {
   return segments;
 }
 
-async function getSegmentSize(url) {
+async function getSegmentSize(url, baseOrigin = 'https://z4.idlixku.com') {
   try {
-    const h = await fetchWithRetry(url, { method: 'HEAD', returnHeadersOnly: true });
+    const h = await fetchWithRetry(url, {
+      method: 'HEAD',
+      headers: getStreamHeaders(baseOrigin),
+      returnHeadersOnly: true,
+    });
     let len = parseInt(h['content-length']);
     if (!isNaN(len) && len > 0) return len;
     const rh = await fetchWithRetry(url, {
       method: 'GET',
-      headers: { Range: 'bytes=0-0' },
+      headers: getStreamHeaders(baseOrigin, { Range: 'bytes=0-0' }),
       returnHeadersOnly: true,
     });
     if (rh['content-range']) {
@@ -487,7 +681,14 @@ async function getSegmentSize(url) {
   }
 }
 
-async function buildByteMap(hlsUrl, resParam, progressCallback, signal, getFromLocalFile = false) {
+async function buildByteMap(
+  hlsUrl,
+  resParam,
+  progressCallback,
+  signal,
+  getFromLocalFile = false,
+  baseOrigin = 'https://z4.idlixku.com',
+) {
   const cacheKey = crypto
     .createHash('md5')
     .update(hlsUrl + resParam)
@@ -503,7 +704,7 @@ async function buildByteMap(hlsUrl, resParam, progressCallback, signal, getFromL
     url: playlistUrl,
     content: playlistContent,
     token,
-  } = await getChildPlaylist(hlsUrl, resParam);
+  } = await getChildPlaylist(hlsUrl, resParam, baseOrigin);
   const segments = parseSegments(playlistContent, playlistUrl, token);
 
   const sizes = new Array(segments.length).fill(0);
@@ -516,7 +717,7 @@ async function buildByteMap(hlsUrl, resParam, progressCallback, signal, getFromL
       const idx = i + offset;
       if (!segments[idx]) return;
       try {
-        sizes[idx] = await getSegmentSize(segments[idx].url);
+        sizes[idx] = await getSegmentSize(segments[idx].url, baseOrigin);
       } catch (e) {
         sizes[idx] = 0;
       }
@@ -548,8 +749,17 @@ app.get('/api/analyze', async (req, res) => {
   try {
     debugLog('➡️ Incoming /api/analyze request');
     let masterUrl = req.query.url;
-    const { claim, redeemUrl, expiresTokenAt, renewalToken, claimExpiresAt, didCookie } = req.query;
+    const {
+      claim,
+      redeemUrl,
+      expiresTokenAt,
+      renewalToken,
+      claimExpiresAt,
+      didCookie,
+      authCookie,
+    } = req.query;
     const targetRes = req.query.res || 'Auto';
+    const baseOrigin = getBaseOrigin(redeemUrl);
 
     if (claim || renewalToken) {
       debugLog('⚙️ Session rotation check for analyze...');
@@ -560,27 +770,29 @@ app.get('/api/analyze', async (req, res) => {
         renewalToken,
         claimExpiresAt,
         didCookie,
+        authCookie,
+        masterUrl,
       );
       if (activeToken) {
         masterUrl = syncToken(masterUrl, activeToken);
       }
     }
 
-    const manifest = await fetchWithRetry(masterUrl);
+    const manifest = await fetchWithRetry(masterUrl, { headers: getStreamHeaders(baseOrigin) });
     const variants = parseMasterVariants(manifest, masterUrl);
 
     const {
       url: playlistUrl,
       content: playlistContent,
       token,
-    } = await getChildPlaylist(masterUrl, targetRes);
+    } = await getChildPlaylist(masterUrl, targetRes, baseOrigin);
     const segments = parseSegments(playlistContent, playlistUrl, token);
 
     const step = Math.max(1, Math.floor(segments.length / 20));
     let totalBytes = 0,
       samples = 0;
     for (let i = 0; i < segments.length; i += step) {
-      const size = await getSegmentSize(segments[i].url);
+      const size = await getSegmentSize(segments[i].url, baseOrigin);
       if (size > 0) {
         totalBytes += size;
         samples++;
@@ -622,8 +834,10 @@ app.get('/api/deep-scan', async (req, res) => {
       renewalToken,
       claimExpiresAt,
       didCookie,
+      authCookie,
       res: targetRes,
     } = req.query;
+    const baseOrigin = getBaseOrigin(redeemUrl);
 
     if (claim || renewalToken) {
       const activeToken = await getOrRotateToken(
@@ -633,12 +847,21 @@ app.get('/api/deep-scan', async (req, res) => {
         renewalToken,
         claimExpiresAt,
         didCookie,
+        authCookie,
+        hlsUrl,
       );
       if (activeToken) hlsUrl = syncToken(hlsUrl, activeToken);
     }
-    await buildByteMap(hlsUrl, targetRes || 'Auto', (cur, total) => {
-      sendEvent({ status: 'progress', pct: Math.floor((cur / total) * 100), cur, total });
-    });
+    await buildByteMap(
+      hlsUrl,
+      targetRes || 'Auto',
+      (cur, total) => {
+        sendEvent({ status: 'progress', pct: Math.floor((cur / total) * 100), cur, total });
+      },
+      undefined,
+      false,
+      baseOrigin,
+    );
     sendEvent({ status: 'done' });
     if (!res.writableEnded) res.end();
   } catch (e) {
@@ -652,7 +875,16 @@ app.get(['/api/proxy-playlist', '/api/proxy-playlist/stream.m3u8'], async (req, 
     debugLog('➡️ Incoming /api/proxy-playlist');
     let originalManifestUrl = req.query.url;
     const targetRes = req.query.res || 'Auto';
-    const { claim, redeemUrl, expiresTokenAt, renewalToken, claimExpiresAt, didCookie } = req.query;
+    const {
+      claim,
+      redeemUrl,
+      expiresTokenAt,
+      renewalToken,
+      claimExpiresAt,
+      didCookie,
+      authCookie,
+    } = req.query;
+    const baseOrigin = getBaseOrigin(redeemUrl);
 
     if (claim || renewalToken) {
       const activeToken = await getOrRotateToken(
@@ -662,16 +894,51 @@ app.get(['/api/proxy-playlist', '/api/proxy-playlist/stream.m3u8'], async (req, 
         renewalToken,
         claimExpiresAt,
         didCookie,
+        authCookie,
+        originalManifestUrl,
       );
       if (activeToken) {
         originalManifestUrl = syncToken(originalManifestUrl, activeToken);
       }
     }
 
+    let manifestText;
+    try {
+      manifestText = await fetchWithRetry(originalManifestUrl, {
+        headers: getStreamHeaders(baseOrigin),
+        throwOnHttpError: true,
+      });
+    } catch (err) {
+      if ((err.statusCode === 401 || err.statusCode === 403) && (claim || renewalToken)) {
+        const rotatedToken = await getOrRotateToken(
+          claim,
+          redeemUrl,
+          expiresTokenAt,
+          renewalToken,
+          claimExpiresAt,
+          didCookie,
+          authCookie,
+          originalManifestUrl,
+          true,
+        );
+        if (rotatedToken) {
+          originalManifestUrl = syncToken(originalManifestUrl, rotatedToken);
+          manifestText = await fetchWithRetry(originalManifestUrl, {
+            headers: getStreamHeaders(baseOrigin),
+            throwOnHttpError: true,
+          });
+        } else {
+          return res.sendStatus(err.statusCode);
+        }
+      } else if (err.statusCode) {
+        return res.sendStatus(err.statusCode);
+      } else {
+        throw err;
+      }
+    }
+
     const urlObj = new URL(originalManifestUrl);
     const token = urlObj.searchParams.get('t');
-
-    let manifestText = await fetchWithRetry(originalManifestUrl);
 
     if (targetRes !== 'Auto' && manifestText.includes('#EXT-X-STREAM-INF')) {
       manifestText = filterManifestByResolution(manifestText, targetRes);
@@ -691,18 +958,28 @@ app.get(['/api/proxy-playlist', '/api/proxy-playlist/stream.m3u8'], async (req, 
       renewalToken,
       claimExpiresAt,
       didCookie,
+      authCookie,
     );
 
     res.set('Content-Type', 'application/vnd.apple.mpegurl').send(rebuildHLS);
   } catch (e) {
     debugLog('❌ Proxy Playlist Error:', e.message);
-    res.sendStatus(500);
+    res.sendStatus(e.statusCode || 500);
   }
 });
 
 app.get('/api/proxy-segment/:payload', async (req, res) => {
   try {
-    const { claim, redeemUrl, expiresTokenAt, renewalToken, claimExpiresAt, didCookie } = req.query;
+    const {
+      claim,
+      redeemUrl,
+      expiresTokenAt,
+      renewalToken,
+      claimExpiresAt,
+      didCookie,
+      authCookie,
+    } = req.query;
+    const baseOrigin = getBaseOrigin(redeemUrl);
     const payload = req.params.payload;
     const hexStr = payload.replace(/\.ts$/, '');
 
@@ -716,19 +993,43 @@ app.get('/api/proxy-segment/:payload', async (req, res) => {
         renewalToken,
         claimExpiresAt,
         didCookie,
+        authCookie,
+        targetUrl,
       );
       if (activeToken) {
         targetUrl = syncToken(targetUrl, activeToken);
       }
     }
 
+    const fetchHeaders = getStreamHeaders(
+      baseOrigin,
+      req.headers.range ? { Range: req.headers.range } : {},
+    );
     const fetchOptions = {
       returnStream: true,
-      headers: { 'User-Agent': USER_AGENT },
+      headers: fetchHeaders,
     };
-    if (req.headers.range) fetchOptions.headers.Range = req.headers.range;
 
-    const stream = await fetchWithRetry(targetUrl, fetchOptions);
+    let stream = await fetchWithRetry(targetUrl, fetchOptions);
+
+    if ((stream.statusCode === 401 || stream.statusCode === 403) && (claim || renewalToken)) {
+      stream.resume();
+      const rotatedToken = await getOrRotateToken(
+        claim,
+        redeemUrl,
+        expiresTokenAt,
+        renewalToken,
+        claimExpiresAt,
+        didCookie,
+        authCookie,
+        targetUrl,
+        true,
+      );
+      if (rotatedToken) {
+        targetUrl = syncToken(targetUrl, rotatedToken);
+        stream = await fetchWithRetry(targetUrl, fetchOptions);
+      }
+    }
 
     res.status(stream.statusCode);
     res.setHeader('Content-Type', stream.headers['content-type'] || 'application/octet-stream');
@@ -756,10 +1057,12 @@ app.get('/api/download', async (req, res) => {
     renewalToken,
     claimExpiresAt,
     didCookie,
+    authCookie,
   } = req.query;
   debugLog(`➡️ Incoming /api/download (Mode: ${mode})`);
   const resParam = targetRes || 'Auto';
   const fileName = (name || 'video').replace(/[^a-z0-9_-]/gi, '_') + '.mp4';
+  const baseOrigin = getBaseOrigin(redeemUrl);
 
   if (claim || renewalToken) {
     const activeToken = await getOrRotateToken(
@@ -769,6 +1072,8 @@ app.get('/api/download', async (req, res) => {
       renewalToken,
       claimExpiresAt,
       didCookie,
+      authCookie,
+      hlsUrl,
     );
     if (activeToken) hlsUrl = syncToken(hlsUrl, activeToken);
   }
@@ -780,6 +1085,7 @@ app.get('/api/download', async (req, res) => {
   if (renewalToken) extraParams += `&renewalToken=${encodeURIComponent(renewalToken)}`;
   if (claimExpiresAt) extraParams += `&claimExpiresAt=${encodeURIComponent(claimExpiresAt)}`;
   if (didCookie) extraParams += `&didCookie=${encodeURIComponent(didCookie)}`;
+  if (authCookie) extraParams += `&authCookie=${encodeURIComponent(authCookie)}`;
 
   if (mode === 'stream') {
     const proxy = `/api/proxy-playlist/stream.m3u8?url=${encodeURIComponent(hlsUrl)}&res=${encodeURIComponent(resParam)}${extraParams}`;
@@ -841,7 +1147,7 @@ app.get('/api/download', async (req, res) => {
 
     if (mode === 'perfect' && !cache) {
       try {
-        cache = await buildByteMap(hlsUrl, resParam, undefined, undefined, true);
+        cache = await buildByteMap(hlsUrl, resParam, undefined, undefined, true, baseOrigin);
       } catch (err) {
         return res.status(500).send('Failed to rebuild map.');
       }
@@ -850,7 +1156,11 @@ app.get('/api/download', async (req, res) => {
     if (mode === 'perfect' && cache) {
       segments = cache.segments;
     } else {
-      const { url: pUrl, content: pContent, token } = await getChildPlaylist(hlsUrl, resParam);
+      const { url: pUrl, content: pContent, token } = await getChildPlaylist(
+        hlsUrl,
+        resParam,
+        baseOrigin,
+      );
       segments = parseSegments(pContent, pUrl, token);
     }
 
@@ -901,14 +1211,18 @@ app.get('/api/download', async (req, res) => {
           renewalToken,
           claimExpiresAt,
           didCookie,
+          authCookie,
+          segUrl,
         );
         if (activeToken) {
           segUrl = syncToken(segUrl, activeToken);
         }
       }
 
-      const headers = {};
-      if (i === startIndex && startByteOffset > 0) headers.Range = `bytes=${startByteOffset}-`;
+      const headers = getStreamHeaders(
+        baseOrigin,
+        i === startIndex && startByteOffset > 0 ? { Range: `bytes=${startByteOffset}-` } : {},
+      );
       let attempt = 0,
         success = false;
       while (!success && attempt < 3 && !isClosed) {
@@ -1087,6 +1401,7 @@ app.get('/', (req, res) => {
   const expiresTokenAt = escapeHtml(data.expiresTokenAt || data.expiresAt || '');
   const claimExpiresAt = escapeHtml(data.claimExpiresAt || '');
   const didCookie = escapeHtml(data.didCookie || '');
+  const authCookie = escapeHtml(data.authCookie || '');
 
   res.send(`<!DOCTYPE html>
 <html lang="en">
@@ -1145,7 +1460,7 @@ app.get('/', (req, res) => {
         #log { font-size: 10px; color: var(--text-dim); margin-top: 6px; letter-spacing: 0.05em; min-height: 14px; }
         .footer-notice { margin-top: 24px; padding: 10px 14px; border: 1px dashed var(--border); border-radius: 8px; font-size: 10px; color: var(--text-muted); letter-spacing: 0.08em; text-align: center; }
         .footer-notice strong { color: var(--text-dim); }
-        #u, #subLink, #claim, #redeemUrl, #renewalToken, #expiresTokenAt, #claimExpiresAt, #didCookie { display: none; }
+        #u, #subLink, #claim, #redeemUrl, #renewalToken, #expiresTokenAt, #claimExpiresAt, #didCookie, #authCookie { display: none; }
     </style>
 </head>
 <body>
@@ -1165,6 +1480,7 @@ app.get('/', (req, res) => {
         <div id="expiresTokenAt">${expiresTokenAt}</div>
         <div id="claimExpiresAt">${claimExpiresAt}</div>
         <div id="didCookie">${didCookie || ''}</div>
+        <div id="authCookie">${authCookie || ''}</div>
 
         <div class="title-box">
             <div class="title-label">Source Title</div>
@@ -1246,6 +1562,7 @@ app.get('/', (req, res) => {
         const expiresTokenData = document.getElementById('expiresTokenAt').textContent.trim();
         const claimExpiresData = document.getElementById('claimExpiresAt').textContent.trim();
         const didCookie = document.getElementById('didCookie').textContent.trim();
+        const authCookie = document.getElementById('authCookie').textContent.trim();
 
         let extraParams = '';
         if (claimData) extraParams += \`&claim=\${encodeURIComponent(claimData)}\`;
@@ -1254,6 +1571,7 @@ app.get('/', (req, res) => {
         if (expiresTokenData) extraParams += \`&expiresTokenAt=\${encodeURIComponent(expiresTokenData)}\`;
         if (claimExpiresData) extraParams += \`&claimExpiresAt=\${encodeURIComponent(claimExpiresData)}\`;
         if (didCookie) extraParams += \`&didCookie=\${encodeURIComponent(didCookie)}\`;
+        if (authCookie) extraParams += \`&authCookie=\${encodeURIComponent(authCookie)}\`;
 
         const log = m => {
             document.getElementById('log').innerText = m;
