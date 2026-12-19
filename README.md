@@ -27,6 +27,9 @@
   </a>
 </p>
 
+> [!IMPORTANT]
+> **AniFlix kini juga tersedia untuk Windows!** Lihat versi port desktop yang dibangun dengan Flutter di repositori **[AniFlix-Windows](https://github.com/FightFarewellFearless/Aniflix-Windows)**.
+
 ---
 
 ## 🌟 Fitur Utama
