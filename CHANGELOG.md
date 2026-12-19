@@ -1,3 +1,6 @@
+# v2.2.0-LTS_JS-19 (19-Desember-2026)
+## Ditambahkan
+- [Film] Dukungan hingga resolusi 1080p pada film
 # v2.2.0-LTS_JS-18 (13-Desember-2026)
 ## Diperbaiki
 - [Film] Perubahan domain
