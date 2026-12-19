@@ -1,3 +1,5 @@
-Haloo... disini mimin mau infoin bahwa AniFlix Versi Windows 10/11 sudah masuk tahap beta, kalian bisa langsung download disini 
-https://drive.usercontent.google.com/download?id=1fFMEqqMr5UWypolYHeI22MTYGKYXh63_&export=download 
-dan bisa infoin segala kendala atau bug yang ditemui ke server discord. Untuk cara menjalankannya nya bisa langsung di extract file zip nya dan run aniflix.exe 🔥 🔥
+# Aniflix Untuk Windows
+
+Haloo... Mimin mau ngasih kabar baik nih.. Aniflix versi windows udah rilis dan bisa langsung di download lewat repository github `FightFarewellFearless/Aniflix-Windows` atau lewat link berikut:
+https://github.com/FightFarewellFearless/AniFlix-Windows/releases/tag/v0.1.0
+Untuk ke depannya, update untuk windows dan android akan dipisah, tetapi untuk sebagian besar perbaikan dan fitur akan diusahakan semirip mungkin dengan versi android nya. Dan karena ini masih versi awal untuk windows, harap maklum jika terdapat kekurangan pada versi ini.
