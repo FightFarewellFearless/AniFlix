@@ -270,22 +270,77 @@ type HlsVariant = {
 //   return solveResponse.embedUrl;
 // }
 
+function formatBandwidthLabel(bw: number): string {
+  if (bw <= 0) return 'Auto';
+  if (bw >= 1000000) {
+    const mbps = (bw / 1000000).toFixed(1).replace(/\.0$/, '');
+    return `${mbps} Mbps`;
+  }
+  const kbps = Math.round(bw / 1000);
+  if (kbps < 1) return `${bw} bps`;
+  return `${kbps} kbps`;
+}
+
+function estimateResolutionFromBandwidth(bw: number): string {
+  if (bw <= 0) return 'Auto';
+  if (bw < 80000) return formatBandwidthLabel(bw);
+  if (bw <= 400000) return '360p';
+  if (bw <= 1050000) return '720p';
+  if (bw <= 6000000) return '1080p';
+  return formatBandwidthLabel(bw);
+}
+
+function computeStreamInfLabels(lines: string[]): Map<number, string> {
+  const entries: Array<{ index: number; bw: number; baseName: string }> = [];
+  const counts = new Map<string, number>();
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.includes('#EXT-X-STREAM-INF')) continue;
+    const bwStr = (line.match(/BANDWIDTH=(\d+)/) || [0, '0'])[1];
+    const bw = parseInt(bwStr, 10) || 0;
+    const res = (line.match(/RESOLUTION=(\d+x\d+)/) || [0, 'Unknown'])[1];
+    const explicitNameMatch = line.match(/NAME="([^"]+)"/);
+    const explicitName = explicitNameMatch ? explicitNameMatch[1] : null;
+    const baseName =
+      explicitName ?? (res !== 'Unknown' ? res : estimateResolutionFromBandwidth(bw));
+    entries.push({ index: i, bw, baseName });
+    counts.set(baseName, (counts.get(baseName) ?? 0) + 1);
+  }
+
+  const labels = new Map<number, string>();
+  for (const entry of entries) {
+    const isDuplicate = (counts.get(entry.baseName) ?? 0) > 1;
+    if (isDuplicate && entry.bw > 0) {
+      const bwLabel = formatBandwidthLabel(entry.bw);
+      labels.set(
+        entry.index,
+        entry.baseName === bwLabel ? entry.baseName : `${entry.baseName} (${bwLabel})`,
+      );
+    } else {
+      labels.set(entry.index, entry.baseName);
+    }
+  }
+  return labels;
+}
+
 function resolveMasterPlaylist(content: string, masterUrl: string): HlsVariant[] {
   if (!content.includes('#EXT-X-STREAM-INF')) return [];
   const lines = content.split('\n');
+  const labels = computeStreamInfLabels(lines);
   const variants: HlsVariant[] = [];
   for (let i = 0; i < lines.length; i++) {
     if (lines[i].includes('#EXT-X-STREAM-INF')) {
       const bw = (lines[i].match(/BANDWIDTH=(\d+)/) || [0, '0'])[1];
       const res = (lines[i].match(/RESOLUTION=(\d+x\d+)/) || [0, 'Unknown'])[1];
-      const name = (lines[i].match(/NAME="([^"]+)"/) || [0, res !== 'Unknown' ? res : 'Auto'])[1];
+      const name = labels.get(i) ?? 'Auto';
       let j = i + 1;
       while (j < lines.length && (lines[j].trim() === '' || lines[j].trim().startsWith('#'))) j++;
       if (j < lines.length) {
         const u = lines[j].trim();
         const fullUrl = u.startsWith('http') ? u : new URL(u, masterUrl).toString();
         variants.push({
-          bw: parseInt(bw),
+          bw: parseInt(bw, 10) || 0,
           resolution: res,
           name: name,
           url: fullUrl,
@@ -1457,20 +1512,34 @@ function filterManifestByResolution(manifest: string, targetRes: string): string
   if (!targetRes || targetRes === 'Auto') return manifest;
 
   const lines = manifest.split('\n');
+  const labels = computeStreamInfLabels(lines);
   const result: string[] = [];
   let skipNextLine = false;
+  let matchedCount = 0;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     if (!line) continue;
 
     if (skipNextLine) {
-      skipNextLine = false;
-      continue;
+      if (!line.startsWith('#')) {
+        skipNextLine = false;
+        continue;
+      }
+      if (line.startsWith('#EXT-X-STREAM-INF')) {
+        skipNextLine = false;
+      } else {
+        continue;
+      }
     }
 
     if (line.startsWith('#EXT-X-STREAM-INF')) {
-      if (line.includes(`NAME="${targetRes}"`) || line.includes(`RESOLUTION=${targetRes}`)) {
+      if (
+        line.includes(`NAME="${targetRes}"`) ||
+        line.includes(`RESOLUTION=${targetRes}`) ||
+        labels.get(i) === targetRes
+      ) {
+        matchedCount++;
         result.push(line);
       } else {
         skipNextLine = true;
@@ -1480,6 +1549,7 @@ function filterManifestByResolution(manifest: string, targetRes: string): string
     }
   }
 
+  if (matchedCount === 0) return manifest;
   return result.join('\n');
 }
 
@@ -1644,6 +1714,7 @@ export {
   getLatestSeries,
   loginFilmAccount,
   refreshAuthSession,
+  resolveMasterPlaylist,
   rewriteManifestToLocalProxy,
   searchFilm,
 };

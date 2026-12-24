@@ -499,13 +499,16 @@ function Video_Film(props: Props) {
   }, [data]);
 
   const resolutionDropdownData = useMemo(() => {
-    const list = [];
-    list.push({ label: 'Auto', value: 'Auto' });
+    const list = [{ label: 'Auto', value: 'Auto' }];
+    const seen = new Set<string>(['Auto']);
     if (data.type === 'stream' && data.variants && data.variants.length > 0) {
       data.variants.forEach(v => {
+        const label = v.name || v.resolution;
+        if (!label || seen.has(label)) return;
+        seen.add(label);
         list.push({
-          label: v.name || v.resolution,
-          value: v.name || v.resolution,
+          label,
+          value: label,
         });
       });
     }
