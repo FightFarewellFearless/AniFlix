@@ -1,3 +1,6 @@
+# v2.2.0-LTS_JS-20 (24-Desember-2026)
+## Diperbaiki
+- [Film] Pemilihan resolusi yang hanya punya 1 pilihan yaitu 'Auto' atau terdapat 3 'Auto'
 # v2.2.0-LTS_JS-19 (19-Desember-2026)
 ## Ditambahkan
 - [Film] Dukungan hingga resolusi 1080p pada film
