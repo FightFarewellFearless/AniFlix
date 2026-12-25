@@ -489,6 +489,7 @@ function Video_Film(props: Props) {
           claim: data.claim,
           redeemUrl: data.redeemUrl,
           renewalToken: data.renewalToken,
+          progressToken: data.progressToken,
           claimExpiresAt: data.claimExpiresAt,
           expiresTokenAt: data.expiresTokenAt,
           didCookie: data.didCookie,
@@ -569,6 +570,9 @@ function Video_Film(props: Props) {
                       data.claim ? `claim=${encodeURIComponent(data.claim)}` : '',
                       data.renewalToken
                         ? `renewalToken=${encodeURIComponent(data.renewalToken)}`
+                        : '',
+                      data.progressToken
+                        ? `progressToken=${encodeURIComponent(data.progressToken)}`
                         : '',
                       data.claimExpiresAt
                         ? `claimExpiresAt=${encodeURIComponent(String(data.claimExpiresAt))}`

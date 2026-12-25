@@ -5,8 +5,11 @@ export interface ClaimApi {
   redeemUrl: string;
   videoId: string;
   title: string;
-  durationSec: null;
+  durationSec: number | null;
   viewerTier: string;
   maxHeight: number;
   renewalToken: string;
+  progressToken?: string;
+  playbackSessionId?: string;
+  remainingMs?: number;
 }

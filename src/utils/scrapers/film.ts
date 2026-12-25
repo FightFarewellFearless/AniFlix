@@ -357,7 +357,11 @@ export const FILM_DOMAIN = 'z4.idlixku.com';
 export const FILM_BASE_URL = 'https://' + FILM_DOMAIN;
 const BASE_URL = FILM_BASE_URL;
 
-const AUTH_CLIENT_VERSION = '1.9.1';
+export const AUTH_CLIENT_VERSION = '1.10.0';
+export const PROACTIVE_RENEW_THRESHOLD_SEC = 120;
+export const CLAIM_RENEW_THRESHOLD_SEC = 60;
+const NON_RECOVERABLE_AUTH_REASONS = new Set(['bad-signature', 'wrong-prefix']);
+const DEVICE_BANNED_COOLDOWN_MS = 5 * 60_000;
 const AUTH_CREDENTIALS = {
   identifier: 'notarealnamehuh1@proton.me',
   password: 'fryraja321',
@@ -389,6 +393,7 @@ type RefreshResult = {
 };
 
 let serverTimeOffsetMs = 0;
+let deviceBannedUntilMs = 0;
 let cachedSessionEpoch: string | null = null;
 let cachedRefreshRecovery: string | null = null;
 let cachedClientFp: string | null = null;
@@ -406,6 +411,95 @@ function syncServerTime(dateHeader: string | null) {
 
 function getServerNowMs(): number {
   return Date.now() + serverTimeOffsetMs;
+}
+
+export function getServerNowSeconds(): number {
+  return Math.floor(getServerNowMs() / 1000);
+}
+
+export function isExternalPentosRedeemUrl(redeemUrl?: string | null): boolean {
+  if (!redeemUrl || !redeemUrl.startsWith('http')) return false;
+  try {
+    const u = new URL(redeemUrl);
+    const host = u.hostname.toLowerCase();
+    return (
+      host === 'em.kryptonitedot.com' ||
+      host === 'majorplay.net' ||
+      host.endsWith('.majorplay.net') ||
+      /^\/api\/play\/?$/.test(u.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function resolveApiBaseOrigin(redeemUrl?: string | null): string {
+  if (redeemUrl && redeemUrl.startsWith('http') && !isExternalPentosRedeemUrl(redeemUrl)) {
+    try {
+      return new URL(redeemUrl).origin;
+    } catch {}
+  }
+  return BASE_URL;
+}
+
+export function normalizeRedeemUrl(redeemUrl?: string | null, baseOrigin = BASE_URL): string {
+  let target = (redeemUrl ?? '').trim();
+  if (!target) target = '/api/watch/session/redeem';
+  if (!target.startsWith('http')) {
+    if (!target.startsWith('/api/') && target.startsWith('/watch/')) {
+      target = '/api' + target;
+    }
+    target = `${baseOrigin}${target.startsWith('/') ? '' : '/'}${target}`;
+  }
+  return target;
+}
+
+export function isSameOriginRedeemUrl(targetUrl: string, baseOrigin = BASE_URL): boolean {
+  try {
+    return new URL(targetUrl).origin === new URL(baseOrigin).origin;
+  } catch {
+    return true;
+  }
+}
+
+export function isRecoverablePlaybackStatus(
+  statusCode: number,
+  headers?: Headers | Record<string, string | undefined> | null,
+): boolean {
+  if (statusCode !== 401 && statusCode !== 403 && statusCode !== 410) {
+    return false;
+  }
+  let reason = '';
+  if (headers) {
+    if (typeof (headers as Headers).get === 'function') {
+      reason = ((headers as Headers).get('x-auth-reason') || '').trim().toLowerCase();
+    } else {
+      for (const [k, v] of Object.entries(headers)) {
+        if (k.toLowerCase() === 'x-auth-reason' && v) {
+          reason = v.trim().toLowerCase();
+          break;
+        }
+      }
+    }
+  }
+  if (reason && NON_RECOVERABLE_AUTH_REASONS.has(reason)) {
+    return false;
+  }
+  return true;
+}
+
+export function syncPlaybackUrlToken(rawUrl: string, token?: string | null): string {
+  if (!token) return rawUrl;
+  try {
+    const u = new URL(rawUrl);
+    u.searchParams.set('t', token);
+    if (u.pathname.startsWith('/v/')) {
+      u.searchParams.set('pm', 'browser');
+    }
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
 }
 
 function generateRandomHex(bytes = 16): string {
@@ -700,6 +794,9 @@ async function loginFilmAccount(replaceExistingSessions = false): Promise<boolea
   if (!replaceExistingSessions && inFlightLogin) return inFlightLogin;
 
   const runLogin = async (replaceSessions: boolean): Promise<boolean> => {
+    if (Date.now() < deviceBannedUntilMs) {
+      return false;
+    }
     const loginUrl = `${BASE_URL}/api/auth/login`;
     const fp = await getClientFingerprint();
     const res = await fetch(loginUrl, {
@@ -720,13 +817,18 @@ async function loginFilmAccount(replaceExistingSessions = false): Promise<boolea
     await syncSetCookies(loginUrl, res);
 
     if (res.ok) {
+      deviceBannedUntilMs = 0;
       await rotateSessionEpoch();
       return true;
     }
 
     const body = await res.json().catch(() => null);
-    if (body?.code === 'AUTH_DEVICE_LIMIT_REACHED' && !replaceSessions) {
+    if (res.status === 409 && body?.code === 'AUTH_DEVICE_LIMIT_REACHED' && !replaceSessions) {
       return runLogin(true);
+    }
+
+    if (res.status === 403 && body?.code === 'DEVICE_BANNED') {
+      deviceBannedUntilMs = Date.now() + DEVICE_BANNED_COOLDOWN_MS;
     }
 
     return false;
@@ -1130,6 +1232,7 @@ type FilmDetail_Stream = {
   claim?: string;
   redeemUrl?: string;
   renewalToken: string;
+  progressToken?: string;
   claimExpiresAt: number;
   expiresTokenAt: number;
   didCookie?: string;
@@ -1210,6 +1313,10 @@ async function getFilmDetails(
     let variants: HlsVariant[] = [];
     try {
       const manifestContent = await fetchPage(redeemApi.url, {
+        headers: {
+          Origin: BASE_URL,
+          Referer: BASE_URL + '/',
+        },
         signal,
       });
       variants = resolveMasterPlaylist(manifestContent, redeemApi.url);
@@ -1254,6 +1361,7 @@ async function getFilmDetails(
         : undefined,
       variants,
       renewalToken: claimApi.renewalToken,
+      progressToken: claimApi.progressToken,
       claimExpiresAt: claimApi.claimExpiresAt,
       expiresTokenAt: redeemApi.expiresAt,
       didCookie: (await CookieManager.get(BASE_URL))?.did?.value,
@@ -1323,6 +1431,7 @@ async function getFilmDetails(
     backgroundImage: `https://image.tmdb.org/t/p/w780${movieApi.backdropPath}`,
     variants,
     renewalToken: claimApi.renewalToken,
+    progressToken: claimApi.progressToken,
     claimExpiresAt: claimApi.claimExpiresAt,
     expiresTokenAt: redeemApi.expiresAt,
     didCookie: (await CookieManager.get(BASE_URL))?.did?.value,
@@ -1338,34 +1447,42 @@ async function claimSession(
   await ensureFilmAuthSession().catch(() => false);
   const verification = playInfo.verification;
   let presetToken = presetVerificationToken;
+  let verificationSolves = 0;
+  let retriedAuth = false;
 
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const verificationToken =
-      presetToken ??
-      (verification
-        ? await turnstileSolver.solve(
-            verification.siteKey,
-            verification.action || 'play',
-            BASE_URL + '/',
-            signal,
-          )
-        : undefined);
-    // A Turnstile token is single-use, so only the first attempt may reuse the
-    // token that was solved while waiting for the gate to unlock.
+  for (let attempt = 0; attempt < 12; attempt++) {
+    if (signal?.aborted) {
+      const err = new Error('Aborted');
+      err.name = 'AbortError';
+      throw err;
+    }
+
+    let verificationToken = presetToken;
+    if (!verificationToken && verification) {
+      if (verificationSolves >= 2) {
+        throw new Error('Verifikasi pemutaran gagal, silakan coba lagi');
+      }
+      verificationSolves++;
+      verificationToken = await turnstileSolver.solve(
+        verification.siteKey,
+        verification.action || 'play',
+        BASE_URL + '/',
+        signal,
+      );
+    }
     presetToken = undefined;
 
     const response = await fetch(BASE_URL + '/api/watch/session/claim', {
       method: 'POST',
       credentials: 'include',
+      cache: 'no-store',
       signal,
       headers: {
         accept: '*/*',
         'accept-language': 'en-US,en;q=0.9',
-        'cache-control': 'no-cache',
+        'cache-control': 'no-store',
         'content-type': 'application/json',
-        pragma: 'no-cache',
         ...userAgentSEC,
-        'upgrade-insecure-requests': '1',
         'User-Agent': deviceUserAgent,
         origin: BASE_URL,
         referer: BASE_URL + '/',
@@ -1378,20 +1495,38 @@ async function claimSession(
 
     syncServerTime(response.headers.get('date'));
 
-    if (response.status === 401 && attempt === 0) {
+    if (response.status === 401 && !retriedAuth) {
+      retriedAuth = true;
+      if (verificationToken) presetToken = verificationToken;
       await ensureFilmAuthSession(true).catch(() => false);
       continue;
     }
 
     if (response.ok) {
-      return (await response.json()) as ClaimApi;
+      const decoded = (await response.json()) as ClaimApi;
+      if (decoded.kind === 'pentos' || decoded.claim) {
+        return decoded;
+      }
+      if (verificationToken) presetToken = verificationToken;
+      const remainingMs = typeof decoded.remainingMs === 'number' ? decoded.remainingMs : 1000;
+      const waitMs = Math.min(5000, Math.max(250, remainingMs + 125));
+      await new Promise(resolve => setTimeout(resolve, waitMs));
+      continue;
     }
 
     const error = await response.json().catch(() => null);
 
     if (response.status === 403 && error?.code === 'VERIFICATION_REQUIRED') {
-      if (attempt === 0) continue;
+      if (verification && verificationSolves < 2) continue;
       throw new Error('Verifikasi pemutaran gagal, silakan coba lagi');
+    }
+
+    if (error?.code === 'PLAYBACK_TITLE_LIMIT') {
+      throw new Error(error?.error ?? 'Batas pemutaran judul tercapai, silakan coba lagi nanti');
+    }
+
+    if (error?.code === 'VERIFICATION_UNAVAILABLE') {
+      throw new Error(error?.error ?? 'Layanan verifikasi sementara tidak tersedia');
     }
 
     if (response.status === 403) {
@@ -1405,6 +1540,115 @@ async function claimSession(
   throw new Error('Verifikasi pemutaran gagal');
 }
 
+export async function refreshWatchClaim(params: {
+  renewalToken: string;
+  progressToken?: string;
+  baseOrigin?: string;
+  signal?: AbortSignal;
+}): Promise<{ statusCode: number; body: Record<string, any> | null }> {
+  const baseOrigin = params.baseOrigin || BASE_URL;
+  await ensureFilmAuthSession().catch(() => false);
+  const endpoint = `${baseOrigin}/api/watch/session/refresh-claim`;
+  const payload = JSON.stringify({
+    renewalToken: params.renewalToken,
+    ...(params.progressToken ? { progressToken: params.progressToken } : {}),
+  });
+
+  const doPost = () =>
+    fetch(endpoint, {
+      method: 'POST',
+      credentials: 'include',
+      cache: 'no-store',
+      signal: params.signal,
+      headers: {
+        accept: '*/*',
+        'content-type': 'application/json',
+        'cache-control': 'no-store',
+        origin: baseOrigin,
+        referer: baseOrigin + '/',
+        ...userAgentSEC,
+        'User-Agent': deviceUserAgent,
+      },
+      body: payload,
+    });
+
+  let res = await doPost();
+  syncServerTime(res.headers.get('date'));
+  await syncSetCookies(endpoint, res);
+
+  if (res.status === 401) {
+    const renewed = await ensureFilmAuthSession(true).catch(() => false);
+    if (renewed) {
+      res = await doPost();
+      syncServerTime(res.headers.get('date'));
+      await syncSetCookies(endpoint, res);
+    }
+  }
+
+  const body = await res.json().catch(() => null);
+  return { statusCode: res.status, body };
+}
+
+export async function redeemWatchClaim(params: {
+  claim: string;
+  redeemUrl?: string;
+  baseOrigin?: string;
+  signal?: AbortSignal;
+}): Promise<{
+  statusCode: number;
+  isClaimExpired: boolean;
+  body: (RedeemApi & Record<string, any>) | null;
+}> {
+  const baseOrigin = params.baseOrigin || BASE_URL;
+  const targetRedeem = normalizeRedeemUrl(params.redeemUrl, baseOrigin);
+  const sameOrigin = isSameOriginRedeemUrl(targetRedeem, baseOrigin);
+  const payload = JSON.stringify({ claim: params.claim, mode: 'browser' });
+
+  const doPost = () =>
+    fetch(targetRedeem, {
+      method: 'POST',
+      credentials: sameOrigin ? 'include' : 'omit',
+      cache: 'no-store',
+      signal: params.signal,
+      headers: {
+        accept: '*/*',
+        'content-type': 'application/json',
+        'cache-control': 'no-store',
+        origin: baseOrigin,
+        referer: baseOrigin + '/',
+        ...(sameOrigin ? userAgentSEC : {}),
+        'User-Agent': deviceUserAgent,
+      },
+      body: payload,
+    });
+
+  if (sameOrigin) {
+    await ensureFilmAuthSession().catch(() => false);
+  }
+
+  let res = await doPost();
+  if (sameOrigin) {
+    syncServerTime(res.headers.get('date'));
+    await syncSetCookies(targetRedeem, res);
+  }
+
+  if (sameOrigin && res.status === 401) {
+    const renewed = await ensureFilmAuthSession(true).catch(() => false);
+    if (renewed) {
+      res = await doPost();
+      syncServerTime(res.headers.get('date'));
+      await syncSetCookies(targetRedeem, res);
+    }
+  }
+
+  const body = await res.json().catch(() => null);
+  const isClaimExpired = sameOrigin
+    ? res.status === 410
+    : res.status === 401 || res.status === 410 || res.status === 422;
+
+  return { statusCode: res.status, isClaimExpired, body };
+}
+
 async function redeemVideo(
   playInfo: PlayInfo,
   signal?: AbortSignal,
@@ -1413,83 +1657,136 @@ async function redeemVideo(
   redeemApi: RedeemApi;
   claimApi: ClaimApi;
 }> {
-  let timeout: NodeJS.Timeout | undefined;
-  const unlockDelayMs = Math.max(0, playInfo.unlockAt - playInfo.serverNow);
-  const totalWaitTime = Math.floor(unlockDelayMs / 1000) || 0;
-  const startTime = Date.now();
-
-  // Solve Turnstile while the gate countdown runs. The token is valid for a few
-  // minutes, so this hides the WebView startup behind a wait the user already has.
-  const verification = playInfo.verification;
-  let prefetchedToken: Promise<string> | undefined;
-  if (verification && unlockDelayMs <= 240_000) {
-    prefetchedToken = turnstileSolver.solve(
-      verification.siteKey,
-      verification.action || 'play',
-      BASE_URL + '/',
-      signal,
-    );
-    // Do not leave an unhandled rejection if the wait is aborted before we await it.
-    prefetchedToken.catch(() => {});
+  if (playInfo.code === 'PLAYBACK_TITLE_LIMIT') {
+    throw new Error(playInfo.error ?? 'Batas pemutaran judul tercapai, silakan coba lagi nanti');
   }
 
-  const updateProgress = () => {
-    const elapsed = Math.floor((Date.now() - startTime) / 1000);
-    onWaitTime?.(Math.min(elapsed, totalWaitTime), totalWaitTime);
-  };
+  let claimApi: ClaimApi;
 
-  updateProgress();
-  await new Promise((res, rej) => {
-    const interval = setInterval(updateProgress, 1000);
-    const handler = () => {
-      clearTimeout(timeout);
-      clearInterval(interval);
-      const err = new Error('Aborted');
-      err.name = 'AbortError';
-      rej(err);
+  if (playInfo.kind === 'pentos' && playInfo.claim) {
+    claimApi = {
+      kind: playInfo.kind,
+      claim: playInfo.claim,
+      claimExpiresAt: playInfo.claimExpiresAt ?? 0,
+      redeemUrl: playInfo.redeemUrl ?? '/api/watch/session/redeem',
+      videoId: playInfo.videoId ?? '',
+      title: playInfo.title ?? '',
+      durationSec: playInfo.durationSec ?? null,
+      viewerTier: playInfo.viewerTier ?? '',
+      maxHeight: playInfo.maxHeight ?? 0,
+      renewalToken: playInfo.renewalToken ?? '',
+      progressToken: playInfo.progressToken,
+      playbackSessionId: playInfo.playbackSessionId,
     };
-    if (signal?.aborted) return handler();
-    signal?.addEventListener('abort', handler, { once: true });
-    timeout = setTimeout(() => {
-      signal?.removeEventListener('abort', handler);
-      clearInterval(interval);
-      res(true);
-    }, unlockDelayMs + 1000);
+  } else {
+    let timeout: NodeJS.Timeout | undefined;
+    const unlockDelayMs = Math.max(0, (playInfo.unlockAt ?? 0) - (playInfo.serverNow ?? 0));
+    const totalWaitTime = Math.floor(unlockDelayMs / 1000) || 0;
+    const startTime = Date.now();
+
+    const verification = playInfo.verification;
+    let prefetchedToken: Promise<string> | undefined;
+    if (verification && unlockDelayMs <= 240_000) {
+      prefetchedToken = turnstileSolver.solve(
+        verification.siteKey,
+        verification.action || 'play',
+        BASE_URL + '/',
+        signal,
+      );
+      prefetchedToken.catch(() => {});
+    }
+
+    const updateProgress = () => {
+      const elapsed = Math.floor((Date.now() - startTime) / 1000);
+      onWaitTime?.(Math.min(elapsed, totalWaitTime), totalWaitTime);
+    };
+
+    updateProgress();
+    if (unlockDelayMs > 0) {
+      await new Promise((res, rej) => {
+        const interval = setInterval(updateProgress, 1000);
+        const handler = () => {
+          clearTimeout(timeout);
+          clearInterval(interval);
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          rej(err);
+        };
+        if (signal?.aborted) return handler();
+        signal?.addEventListener('abort', handler, { once: true });
+        timeout = setTimeout(() => {
+          signal?.removeEventListener('abort', handler);
+          clearInterval(interval);
+          res(true);
+        }, unlockDelayMs + 125);
+      });
+    }
+
+    let verificationToken: string | undefined;
+    if (prefetchedToken) {
+      try {
+        verificationToken = await prefetchedToken;
+      } catch (error) {
+        const fatal =
+          signal?.aborted ||
+          (error instanceof Error &&
+            (error.name === 'AbortError' ||
+              error.message === 'Aborted' ||
+              error.message === 'Verifikasi dibatalkan' ||
+              error.message.includes('timeout')));
+        if (fatal) throw error;
+        verificationToken = undefined;
+      }
+    }
+    claimApi = await claimSession(playInfo, signal, verificationToken);
+  }
+
+  claimApi.redeemUrl = normalizeRedeemUrl(claimApi.redeemUrl, BASE_URL);
+
+  let redeemResult = await redeemWatchClaim({
+    claim: claimApi.claim,
+    redeemUrl: claimApi.redeemUrl,
+    baseOrigin: BASE_URL,
+    signal,
   });
-  let verificationToken: string | undefined;
-  if (prefetchedToken) {
-    try {
-      verificationToken = await prefetchedToken;
-    } catch (error) {
-      const fatal =
-        signal?.aborted ||
-        (error instanceof Error &&
-          (error.name === 'AbortError' ||
-            error.message === 'Aborted' ||
-            error.message === 'Verifikasi dibatalkan' ||
-            error.message.includes('timeout')));
-      if (fatal) throw error;
-      // The prefetch may have failed transiently (for example the first attempt
-      // on the minimal host page). Let claimSession try once more instead of
-      // failing the playback immediately.
-      verificationToken = undefined;
+
+  if (redeemResult.isClaimExpired && claimApi.renewalToken) {
+    const refreshed = await refreshWatchClaim({
+      renewalToken: claimApi.renewalToken,
+      progressToken: claimApi.progressToken,
+      baseOrigin: BASE_URL,
+      signal,
+    });
+    if (refreshed.statusCode >= 200 && refreshed.statusCode < 300 && refreshed.body?.claim) {
+      claimApi.claim = refreshed.body.claim;
+      if (refreshed.body.claimExpiresAt) {
+        claimApi.claimExpiresAt = Number(refreshed.body.claimExpiresAt);
+      }
+      if (refreshed.body.renewalToken) {
+        claimApi.renewalToken = refreshed.body.renewalToken;
+      }
+      if (refreshed.body.progressToken) {
+        claimApi.progressToken = refreshed.body.progressToken;
+      }
+      if (refreshed.body.redeemUrl) {
+        claimApi.redeemUrl = normalizeRedeemUrl(refreshed.body.redeemUrl, BASE_URL);
+      }
+      redeemResult = await redeemWatchClaim({
+        claim: claimApi.claim,
+        redeemUrl: claimApi.redeemUrl,
+        baseOrigin: BASE_URL,
+        signal,
+      });
     }
   }
-  const claimApi: ClaimApi = await claimSession(playInfo, signal, verificationToken);
-  claimApi.redeemUrl = claimApi.redeemUrl.startsWith('/')
-    ? BASE_URL + '/api' + claimApi.redeemUrl
-    : claimApi.redeemUrl;
-  const redeemApi: RedeemApi = await fetchPage(claimApi.redeemUrl, {
-    method: 'POST',
-    signal,
-    headers: {
-      Referer: FILM_BASE_URL + '/',
-      Origin: FILM_BASE_URL,
-    },
-    asJson: true,
-    body: JSON.stringify({ claim: claimApi.claim, mode: 'browser' }),
-  });
-  return { redeemApi, claimApi };
+
+  if (redeemResult.statusCode < 200 || redeemResult.statusCode >= 300 || !redeemResult.body?.url) {
+    throw new Error(
+      redeemResult.body?.error ?? `Gagal menukar sesi pemutaran (${redeemResult.statusCode})`,
+    );
+  }
+
+  return { redeemApi: redeemResult.body, claimApi };
 }
 
 async function getFilmSeasonDetails(seasonUrl: string, signal?: AbortSignal): Promise<FilmSeason> {
@@ -1611,34 +1908,59 @@ function rewriteManifestToLocalProxy(
 
 export const STREAMING_MIDDLE_SERVER_PORT = 43621;
 
+export type TokenRotationResult = {
+  rotated: boolean;
+  attempted: boolean;
+  failed: boolean;
+};
+
 export const middleServerCallback = async (
   req: IncomingMessage,
   res: ServerResponse,
-  checkAndRotateTokenRef: React.RefObject<() => Promise<void>>,
+  checkAndRotateTokenRef: React.RefObject<(force?: boolean) => Promise<TokenRotationResult | void>>,
   activeTokenRef: React.RefObject<string | undefined>,
 ) => {
   try {
     const localUrlObj = new URL(`http://localhost${req.url}`);
     const path = localUrlObj.pathname;
     if (path === '/manifest') {
-      await checkAndRotateTokenRef.current();
+      const initialRot = (await checkAndRotateTokenRef.current(false)) || {
+        rotated: false,
+        attempted: false,
+        failed: false,
+      };
       const originalManifestUrl = decodeURIComponent(localUrlObj.searchParams.get('url')!);
       const targetRes = localUrlObj.searchParams.get('res') || 'Auto';
 
-      const upstreamUrlObj = new URL(originalManifestUrl);
-      if (activeTokenRef.current) {
-        upstreamUrlObj.searchParams.set('t', activeTokenRef.current);
+      const manifestHeaders = {
+        'Cache-Control': 'no-store',
+        origin: FILM_BASE_URL,
+        referer: FILM_BASE_URL + '/',
+        Accept: '*/*',
+        'User-Agent': deviceUserAgent,
+      };
+
+      let upstreamUrl = syncPlaybackUrlToken(originalManifestUrl, activeTokenRef.current);
+      let manifestResponse = await expoFetch(upstreamUrl, { headers: manifestHeaders });
+
+      if (
+        isRecoverablePlaybackStatus(manifestResponse.status, manifestResponse.headers) &&
+        !(initialRot.attempted && initialRot.failed)
+      ) {
+        const forced = await checkAndRotateTokenRef.current(true);
+        if (forced?.rotated) {
+          upstreamUrl = syncPlaybackUrlToken(originalManifestUrl, activeTokenRef.current);
+          manifestResponse = await expoFetch(upstreamUrl, { headers: manifestHeaders });
+        }
       }
 
-      const manifestResponse = await expoFetch(upstreamUrlObj.toString(), {
-        headers: {
-          'Cache-Control': 'no-store',
-          origin: FILM_BASE_URL,
-          referer: FILM_BASE_URL + '/',
-          Accept: '*/*',
-          'User-Agent': deviceUserAgent,
-        },
-      });
+      if (!manifestResponse.ok) {
+        res.statusCode = manifestResponse.status;
+        res.end();
+        return;
+      }
+
+      const upstreamUrlObj = new URL(upstreamUrl);
       let manifestText = await manifestResponse.text();
       if (targetRes !== 'Auto' && manifestText.includes('#EXT-X-STREAM-INF')) {
         manifestText = filterManifestByResolution(manifestText, targetRes);
@@ -1656,13 +1978,12 @@ export const middleServerCallback = async (
       res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
       res.end(rebuildHLS, 'utf-8');
     } else if (req.url.startsWith('/segment')) {
-      await checkAndRotateTokenRef.current();
+      const initialRot = (await checkAndRotateTokenRef.current(false)) || {
+        rotated: false,
+        attempted: false,
+        failed: false,
+      };
       const originalSegmentUrl = decodeURIComponent(localUrlObj.searchParams.get('url')!);
-      const segmentUrlObj = new URL(originalSegmentUrl);
-
-      if (activeTokenRef.current) {
-        segmentUrlObj.searchParams.set('t', activeTokenRef.current);
-      }
 
       const fetchHeaders: any = {
         'Cache-Control': 'no-store',
@@ -1673,9 +1994,24 @@ export const middleServerCallback = async (
       if (req.headers.range || req.headers.Range) {
         fetchHeaders.Range = req.headers.range || req.headers.Range;
       }
-      const segmentResponse = await expoFetch(segmentUrlObj.toString(), {
+
+      let segmentUrl = syncPlaybackUrlToken(originalSegmentUrl, activeTokenRef.current);
+      let segmentResponse = await expoFetch(segmentUrl, {
         headers: fetchHeaders,
       });
+
+      if (
+        isRecoverablePlaybackStatus(segmentResponse.status, segmentResponse.headers) &&
+        !(initialRot.attempted && initialRot.failed)
+      ) {
+        const forced = await checkAndRotateTokenRef.current(true);
+        if (forced?.rotated) {
+          segmentUrl = syncPlaybackUrlToken(originalSegmentUrl, activeTokenRef.current);
+          segmentResponse = await expoFetch(segmentUrl, {
+            headers: fetchHeaders,
+          });
+        }
+      }
 
       res.statusCode = segmentResponse.status;
       res.setHeader(
@@ -1685,6 +2021,8 @@ export const middleServerCallback = async (
 
       const contentRange = segmentResponse.headers.get('content-range');
       if (contentRange) res.setHeader('Content-Range', contentRange);
+      const contentLength = segmentResponse.headers.get('content-length');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
 
       try {
         const arrayBuffer = await segmentResponse.arrayBuffer();

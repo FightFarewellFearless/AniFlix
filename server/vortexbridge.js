@@ -22,6 +22,42 @@ function debugLog(...args) {
 }
 
 const TOKEN_STORAGE = new Map();
+const SERVER_AUTH_SESSIONS = new Map();
+
+const AUTH_CLIENT_VERSION = '1.10.0';
+const PROACTIVE_RENEW_THRESHOLD_SEC = 120;
+const CLAIM_RENEW_THRESHOLD_SEC = 60;
+const ACCESS_TOKEN_LEEWAY_SEC = 60;
+const REDEEM_CAP_MAX = 6;
+const REDEEM_CAP_WINDOW_MS = 60_000;
+const REDEEM_FAILURE_COOLDOWN_MS = 5_000;
+const DEVICE_BANNED_COOLDOWN_MS = 5 * 60_000;
+const NON_RECOVERABLE_AUTH_REASONS = new Set(['bad-signature', 'wrong-prefix']);
+const SERVER_AUTH_IDENTIFIER =
+  process.env.IDLIX_AUTH_IDENTIFIER || 'notarealnamehuh1@proton.me';
+const SERVER_AUTH_PASSWORD = process.env.IDLIX_AUTH_PASSWORD || 'fryraja321';
+const REFRESH_RECOVERY_RE = /^[A-Za-z0-9_-]{32,128}$/;
+
+let customUpstreamRequester = null;
+function setUpstreamRequester(fn) {
+  customUpstreamRequester = fn || null;
+}
+
+async function upstreamPost(url, options) {
+  if (customUpstreamRequester) {
+    return customUpstreamRequester('POST', url, options);
+  }
+  gotScraping ??= (await import('got-scraping')).gotScraping;
+  return gotScraping.post(url, options);
+}
+
+async function upstreamGet(url, options) {
+  if (customUpstreamRequester) {
+    return customUpstreamRequester('GET', url, options);
+  }
+  gotScraping ??= (await import('got-scraping')).gotScraping;
+  return gotScraping.get(url, options);
+}
 
 const app = express();
 app.set('trust proxy', true);
@@ -31,6 +67,11 @@ const TIMEOUT_MS = 20000;
 const MAX_RETRIES = 5;
 const USER_AGENT =
   'Mozilla/5.0 (Linux; Android 13; SM-G981B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36';
+const SERVER_CLIENT_FP = crypto
+  .createHash('sha256')
+  .update(`vortexbridge-server|${USER_AGENT}`)
+  .digest('hex');
+const SERVER_REFRESH_RECOVERY = crypto.randomBytes(32).toString('base64url');
 
 class BandwidthThrottle extends Transform {
   constructor(bytesPerSecond) {
@@ -138,7 +179,9 @@ async function initTorProxy() {
 
   comicAgent = new SocksProxyAgent(`socks5h://127.0.0.1:${TOR_PROXY_PORT}`);
 }
-initTorProxy();
+if (require.main === module) {
+  initTorProxy();
+}
 
 // ==========================================
 // 2. CORE HLS & PROXY LOGIC (AUTO RENEW SYSTEM)
@@ -156,8 +199,23 @@ function extractStreamToken(urlStr) {
   }
 }
 
+function isExternalPentosRedeemUrl(redeemUrl) {
+  if (!redeemUrl || !redeemUrl.startsWith('http')) return false;
+  try {
+    const u = new URL(redeemUrl);
+    return (
+      u.hostname === 'em.kryptonitedot.com' ||
+      u.hostname === 'majorplay.net' ||
+      u.hostname.endsWith('.majorplay.net') ||
+      /^\/api\/play\/?$/.test(u.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
 function getBaseOrigin(redeemUrl) {
-  if (redeemUrl && redeemUrl.startsWith('http')) {
+  if (redeemUrl && redeemUrl.startsWith('http') && !isExternalPentosRedeemUrl(redeemUrl)) {
     try {
       return new URL(redeemUrl).origin;
     } catch {}
@@ -177,6 +235,120 @@ function getStreamHeaders(baseOrigin, extra = {}) {
   };
 }
 
+function parseCookieHeader(cookieHeader) {
+  const map = new Map();
+  if (!cookieHeader) return map;
+  for (const part of String(cookieHeader).split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > 0) {
+      const name = part.slice(0, idx).trim();
+      const val = part.slice(idx + 1).trim();
+      if (name) map.set(name, val);
+    }
+  }
+  return map;
+}
+
+function serializeCookieMap(map) {
+  return Array.from(map.entries())
+    .filter(([, v]) => v !== undefined && v !== null && v !== '')
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
+function extractCookieValue(cookieHeader, name) {
+  const map = parseCookieHeader(cookieHeader);
+  return map.get(name) || null;
+}
+
+function parseJwtExp(token) {
+  if (!token || typeof token !== 'string') return null;
+  try {
+    const parts = token.split('.');
+    if (parts.length < 2) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const payload = JSON.parse(Buffer.from(padded, 'base64').toString('utf8'));
+    return typeof payload?.exp === 'number' && Number.isFinite(payload.exp) ? payload.exp : null;
+  } catch {
+    return null;
+  }
+}
+
+function getAccessTokenExp(cookieHeader) {
+  const token = extractCookieValue(cookieHeader, 'access_token');
+  return token ? parseJwtExp(token) : null;
+}
+
+function isAccessTokenCookieValid(cookieHeader, leewaySec = ACCESS_TOKEN_LEEWAY_SEC) {
+  const token = extractCookieValue(cookieHeader, 'access_token');
+  if (!token) return false;
+  const exp = parseJwtExp(token);
+  if (exp === null) return true;
+  return exp > Math.floor(Date.now() / 1000) + leewaySec;
+}
+
+function pickFresherAuthCookie(existingCookie, incomingCookie) {
+  if (!incomingCookie) return existingCookie || null;
+  if (!existingCookie) return incomingCookie;
+  if (existingCookie === incomingCookie) return existingCookie;
+
+  const existingExp = getAccessTokenExp(existingCookie) ?? 0;
+  const incomingExp = getAccessTokenExp(incomingCookie) ?? 0;
+
+  if (incomingExp > existingExp) {
+    return mergeCookieHeaders(existingCookie, incomingCookie);
+  }
+  if (!extractCookieValue(existingCookie, 'access_token') && extractCookieValue(incomingCookie, 'access_token')) {
+    return mergeCookieHeaders(existingCookie, incomingCookie);
+  }
+  if (!extractCookieValue(existingCookie, 'refresh_token') && extractCookieValue(incomingCookie, 'refresh_token')) {
+    return mergeCookieHeaders(existingCookie, incomingCookie);
+  }
+  return existingCookie;
+}
+
+function mergeCookieHeaders(baseHeader, overrideHeader) {
+  const map = parseCookieHeader(baseHeader);
+  for (const [k, v] of parseCookieHeader(overrideHeader)) {
+    if (v) map.set(k, v);
+  }
+  return serializeCookieMap(map);
+}
+
+function normalizeRedeemUrl(redeemUrl, baseOrigin) {
+  let targetRedeem = redeemUrl || '/api/watch/session/redeem';
+  if (!targetRedeem.startsWith('http')) {
+    if (!targetRedeem.startsWith('/api/') && targetRedeem.startsWith('/watch/')) {
+      targetRedeem = '/api' + targetRedeem;
+    }
+    targetRedeem = `${baseOrigin}${targetRedeem.startsWith('/') ? '' : '/'}${targetRedeem}`;
+  }
+  return targetRedeem;
+}
+
+function isSameOriginUrl(targetUrl, baseOrigin) {
+  try {
+    return new URL(targetUrl).origin === new URL(baseOrigin).origin;
+  } catch {
+    return true;
+  }
+}
+
+function isRecoverablePlaybackStatus(statusCode, headers = {}) {
+  if (statusCode !== 401 && statusCode !== 403 && statusCode !== 410) {
+    return false;
+  }
+  const authReason =
+    headers['x-auth-reason'] ||
+    headers['X-Auth-Reason'] ||
+    '';
+  if (authReason && NON_RECOVERABLE_AUTH_REASONS.has(String(authReason).trim().toLowerCase())) {
+    return false;
+  }
+  return true;
+}
+
 function buildCookieHeader(didCookie, authCookie) {
   if (authCookie) {
     if (didCookie && !/(?:^|;\s*)did=/.test(authCookie)) {
@@ -188,61 +360,267 @@ function buildCookieHeader(didCookie, authCookie) {
 }
 
 function mergeSetCookiesIntoCookieHeader(existingCookieHeader, setCookieHeaders) {
-  const map = new Map();
-  if (existingCookieHeader) {
-    for (const part of String(existingCookieHeader).split(';')) {
-      const idx = part.indexOf('=');
-      if (idx > 0) {
-        const name = part.slice(0, idx).trim();
-        const val = part.slice(idx + 1).trim();
-        if (name) map.set(name, val);
-      }
-    }
-  }
+  const map = parseCookieHeader(existingCookieHeader);
   const list = Array.isArray(setCookieHeaders)
     ? setCookieHeaders
     : setCookieHeaders
       ? [setCookieHeaders]
       : [];
   for (const raw of list) {
-    const firstPart = String(raw).split(';')[0];
+    const parts = String(raw).split(';');
+    const firstPart = parts[0];
     const idx = firstPart.indexOf('=');
     if (idx > 0) {
       const name = firstPart.slice(0, idx).trim();
       const val = firstPart.slice(idx + 1).trim();
-      if (name) map.set(name, val);
+      const isClearing = parts.some(p => /^max-age\s*=\s*0$/i.test(p.trim()));
+      if (name) {
+        if (isClearing || val === '') {
+          map.delete(name);
+        } else {
+          map.set(name, val);
+        }
+      }
     }
   }
-  return Array.from(map.entries())
-    .map(([k, v]) => `${k}=${v}`)
-    .join('; ');
+  return serializeCookieMap(map);
+}
+
+function getOrCreateServerAuthSession(baseOrigin) {
+  let session = SERVER_AUTH_SESSIONS.get(baseOrigin);
+  if (!session) {
+    session = {
+      authCookie: null,
+      inFlight: null,
+      bannedUntil: 0,
+      lastAuthFailureAt: 0,
+    };
+    SERVER_AUTH_SESSIONS.set(baseOrigin, session);
+  }
+  return session;
 }
 
 async function refreshUpstreamAuth(baseOrigin, cookieHeader) {
-  if (!cookieHeader) return null;
+  if (!cookieHeader || !/(?:^|;\s*)refresh_token=/.test(cookieHeader)) {
+    return { ok: false, terminal: false, status: 0, cookieHeader: null };
+  }
+
+  const cookieRecovery = extractCookieValue(cookieHeader, 'refresh_recovery');
+  const recovery =
+    cookieRecovery && REFRESH_RECOVERY_RE.test(cookieRecovery)
+      ? cookieRecovery
+      : SERVER_REFRESH_RECOVERY;
+
   try {
-    gotScraping ??= (await import('got-scraping')).gotScraping;
-    const response = await gotScraping.post(`${baseOrigin}/api/auth/refresh?bootstrap=0`, {
+    const response = await upstreamPost(`${baseOrigin}/api/auth/refresh?bootstrap=0`, {
       headers: {
         Referer: `${baseOrigin}/`,
         Origin: baseOrigin,
         'Content-Type': 'application/json',
         'Cache-Control': 'no-store',
-        'X-Client-Version': '1.9.1',
+        'X-Client-Version': AUTH_CLIENT_VERSION,
+        'X-Refresh-Recovery': recovery,
         Cookie: cookieHeader,
       },
       responseType: 'json',
       throwHttpErrors: false,
     });
+
     const setCookies = response.headers?.['set-cookie'];
-    if (response.statusCode >= 200 && response.statusCode < 300 && setCookies) {
-      return mergeSetCookiesIntoCookieHeader(cookieHeader, setCookies);
+    const mergedCookie = setCookies
+      ? mergeSetCookiesIntoCookieHeader(cookieHeader, setCookies)
+      : cookieHeader;
+
+    if (response.statusCode >= 200 && response.statusCode < 300) {
+      debugLog(`✅ Upstream auth refreshed (${response.statusCode})`);
+      return { ok: true, terminal: false, status: response.statusCode, cookieHeader: mergedCookie };
     }
-    return null;
+
+    const body = response.body && typeof response.body === 'object' ? response.body : {};
+    debugLog(
+      `⚠️ Upstream auth refresh failed (${response.statusCode}): ${JSON.stringify(body)}`,
+    );
+
+    if (response.statusCode === 409 && body.code === 'REFRESH_RACE') {
+      const deadline = Date.now() + 2500;
+      let latestCookie = mergedCookie;
+      for (const delay of [80, 160, 320, 640]) {
+        await new Promise(resolve => setTimeout(resolve, delay));
+        if (Date.now() >= deadline) break;
+        const meResp = await upstreamGet(`${baseOrigin}/api/auth/me`, {
+          headers: {
+            Referer: `${baseOrigin}/`,
+            Origin: baseOrigin,
+            'Cache-Control': 'no-store',
+            'X-Client-Version': AUTH_CLIENT_VERSION,
+            Cookie: latestCookie,
+          },
+          responseType: 'json',
+          throwHttpErrors: false,
+        });
+        if (meResp.headers?.['set-cookie']) {
+          latestCookie = mergeSetCookiesIntoCookieHeader(
+            latestCookie,
+            meResp.headers['set-cookie'],
+          );
+        }
+        if (meResp.statusCode >= 200 && meResp.statusCode < 300) {
+          const meBody = meResp.body;
+          if (meBody && typeof meBody === 'object' && 'user' in meBody) {
+            debugLog('✅ Upstream auth recovered after REFRESH_RACE via /api/auth/me');
+            return { ok: true, terminal: false, race: true, status: 200, cookieHeader: latestCookie };
+          }
+        } else if (meResp.statusCode !== 401) {
+          return {
+            ok: false,
+            terminal: false,
+            race: true,
+            status: meResp.statusCode,
+            cookieHeader: null,
+          };
+        }
+      }
+      return { ok: false, terminal: false, race: true, status: 409, cookieHeader: null };
+    }
+
+    if (response.statusCode === 401 && body.code === 'REFRESH_TERMINAL') {
+      return { ok: false, terminal: true, status: 401, cookieHeader: null };
+    }
+
+    return { ok: false, terminal: false, status: response.statusCode, cookieHeader: null };
   } catch (e) {
-    debugLog('❌ Upstream auth refresh failed:', e.message);
+    debugLog('❌ Upstream auth refresh error:', e.message);
+    return { ok: false, terminal: false, status: 0, cookieHeader: null };
+  }
+}
+
+async function loginServerAuth(baseOrigin, didCookie, replaceExistingSessions = false) {
+  if (!SERVER_AUTH_IDENTIFIER || !SERVER_AUTH_PASSWORD) return null;
+  const session = getOrCreateServerAuthSession(baseOrigin);
+  if (Date.now() < session.bannedUntil) {
+    debugLog('⛔ Skipping server auth login: device temporarily marked banned');
     return null;
   }
+
+  try {
+    const cookieHeader = didCookie ? `did=${didCookie}` : '';
+    const response = await upstreamPost(`${baseOrigin}/api/auth/login`, {
+      json: {
+        identifier: SERVER_AUTH_IDENTIFIER,
+        password: SERVER_AUTH_PASSWORD,
+        ...(replaceExistingSessions ? { replaceExistingSessions: true } : {}),
+      },
+      headers: {
+        Referer: `${baseOrigin}/`,
+        Origin: baseOrigin,
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+        'X-Client-Version': AUTH_CLIENT_VERSION,
+        'X-Client-Fp': SERVER_CLIENT_FP,
+        ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+      },
+      responseType: 'json',
+      throwHttpErrors: false,
+    });
+
+    const body = response.body && typeof response.body === 'object' ? response.body : {};
+    if (response.statusCode >= 200 && response.statusCode < 300) {
+      const merged = mergeSetCookiesIntoCookieHeader(
+        cookieHeader,
+        response.headers?.['set-cookie'],
+      );
+      if (merged) {
+        session.authCookie = merged;
+        session.lastAuthFailureAt = 0;
+        debugLog(`✅ Server auth login succeeded (${response.statusCode})`);
+        return merged;
+      }
+    }
+
+    debugLog(`⚠️ Server auth login failed (${response.statusCode}): ${JSON.stringify(body)}`);
+
+    if (
+      response.statusCode === 409 &&
+      body.code === 'AUTH_DEVICE_LIMIT_REACHED' &&
+      !replaceExistingSessions
+    ) {
+      return loginServerAuth(baseOrigin, didCookie, true);
+    }
+
+    if (response.statusCode === 403 && body.code === 'DEVICE_BANNED') {
+      session.bannedUntil = Date.now() + DEVICE_BANNED_COOLDOWN_MS;
+    }
+
+    session.lastAuthFailureAt = Date.now();
+    return null;
+  } catch (e) {
+    debugLog('❌ Server auth login error:', e.message);
+    session.lastAuthFailureAt = Date.now();
+    return null;
+  }
+}
+
+async function ensureAuthCookieForOrigin(
+  baseOrigin,
+  currentAuthCookie,
+  didCookie,
+  forceRefresh = false,
+) {
+  const session = getOrCreateServerAuthSession(baseOrigin);
+
+  if (!forceRefresh) {
+    if (isAccessTokenCookieValid(currentAuthCookie)) {
+      return currentAuthCookie;
+    }
+    if (isAccessTokenCookieValid(session.authCookie)) {
+      return buildCookieHeader(didCookie, session.authCookie);
+    }
+  }
+
+  if (session.inFlight) {
+    return session.inFlight;
+  }
+
+  const runAuth = async () => {
+    const candidates = [];
+    if (currentAuthCookie && /(?:^|;\s*)refresh_token=/.test(currentAuthCookie)) {
+      candidates.push(buildCookieHeader(didCookie, currentAuthCookie));
+    }
+    if (
+      session.authCookie &&
+      /(?:^|;\s*)refresh_token=/.test(session.authCookie) &&
+      session.authCookie !== currentAuthCookie
+    ) {
+      candidates.push(buildCookieHeader(didCookie, session.authCookie));
+    }
+
+    for (const candidate of candidates) {
+      const refreshed = await refreshUpstreamAuth(baseOrigin, candidate);
+      if (refreshed.ok && refreshed.cookieHeader) {
+        session.authCookie = refreshed.cookieHeader;
+        session.lastAuthFailureAt = 0;
+        return refreshed.cookieHeader;
+      }
+      if (refreshed.terminal && candidate === buildCookieHeader(didCookie, session.authCookie)) {
+        session.authCookie = null;
+      }
+    }
+
+    if (Date.now() - session.lastAuthFailureAt < REDEEM_FAILURE_COOLDOWN_MS) {
+      return currentAuthCookie || session.authCookie || null;
+    }
+
+    const loggedIn = await loginServerAuth(baseOrigin, didCookie, false);
+    if (loggedIn) {
+      return loggedIn;
+    }
+    return currentAuthCookie || session.authCookie || null;
+  };
+
+  session.inFlight = runAuth().finally(() => {
+    session.inFlight = null;
+  });
+  return session.inFlight;
 }
 
 async function getOrRotateToken(
@@ -255,8 +633,11 @@ async function getOrRotateToken(
   authCookie,
   initialUrl,
   forceRotate = false,
+  progressToken = null,
 ) {
-  if (!claim && !renewalToken) return null;
+  if (!claim && !renewalToken) {
+    return { token: extractStreamToken(initialUrl), rotated: false, attempted: false, failed: false };
+  }
 
   const now = Math.floor(Date.now() / 1000);
   const storageKey = claim || renewalToken;
@@ -269,61 +650,114 @@ async function getOrRotateToken(
       claim: claim || null,
       claimExpiresAt: claimExpiresAt ? Number(claimExpiresAt) : 0,
       renewalToken: renewalToken || null,
+      progressToken: progressToken || null,
       redeemUrl: redeemUrl || null,
       authCookie: authCookie || null,
+      renewalRejected: false,
+      redeemTimestamps: [],
+      lastFailureAt: 0,
       inFlight: null,
     };
     TOKEN_STORAGE.set(storageKey, entry);
   } else {
-    if (authCookie && !entry.authCookie) entry.authCookie = authCookie;
+    entry.authCookie = pickFresherAuthCookie(entry.authCookie, authCookie);
+    if (progressToken && !entry.progressToken) entry.progressToken = progressToken;
     if (!entry.token && initialUrl) entry.token = extractStreamToken(initialUrl);
-  }
-
-  if (forceRotate) {
-    entry.expiresTokenAt = 0;
   }
 
   if (entry.inFlight) {
     return entry.inFlight;
   }
 
-  const runRotation = async () => {
-    gotScraping ??= (await import('got-scraping')).gotScraping;
-    const baseOrigin = getBaseOrigin(entry.redeemUrl);
+  const needProactiveClaim = Boolean(
+    entry.renewalToken &&
+      !entry.renewalRejected &&
+      (!entry.claim || !entry.claimExpiresAt || entry.claimExpiresAt < now + CLAIM_RENEW_THRESHOLD_SEC),
+  );
+  const needRedeem = Boolean(
+    entry.claim &&
+      (forceRotate || !entry.token || entry.expiresTokenAt < now + PROACTIVE_RENEW_THRESHOLD_SEC),
+  );
 
-    // TAHAP 1: Refresh Claim jika Claim mendekati kadaluarsa (<= 60s)
-    if (entry.renewalToken && (!entry.claimExpiresAt || entry.claimExpiresAt < now + 60)) {
+  if (!needProactiveClaim && !needRedeem) {
+    return { token: entry.token, rotated: false, attempted: false, failed: false };
+  }
+
+  if (entry.lastFailureAt && Date.now() - entry.lastFailureAt < REDEEM_FAILURE_COOLDOWN_MS) {
+    debugLog('⏳ Skipping redeem attempt during failure cooldown.');
+    return { token: entry.token, rotated: false, attempted: false, failed: true };
+  }
+
+  const runRotation = async () => {
+    const baseOrigin = getBaseOrigin(entry.redeemUrl);
+    const serverSession = getOrCreateServerAuthSession(baseOrigin);
+    let attempted = false;
+    let rotated = false;
+    let failed = false;
+
+    const recordRedeemAttempt = () => {
+      const nowMs = Date.now();
+      entry.redeemTimestamps = entry.redeemTimestamps.filter(
+        ts => nowMs - ts < REDEEM_CAP_WINDOW_MS,
+      );
+      if (entry.redeemTimestamps.length >= REDEEM_CAP_MAX) {
+        debugLog('⛔ Redeem rate cap reached (6/60s). Skipping attempt.');
+        return false;
+      }
+      entry.redeemTimestamps.push(nowMs);
+      return true;
+    };
+
+    const doRefreshClaim = async () => {
+      if (!entry.renewalToken || entry.renewalRejected) return false;
+      attempted = true;
       debugLog('🔄 Claim expired or close to expiration. Refreshing claim via renewalToken...');
       try {
+        const ensuredCookie = await ensureAuthCookieForOrigin(
+          baseOrigin,
+          entry.authCookie,
+          didCookie,
+          false,
+        );
+        if (ensuredCookie) entry.authCookie = pickFresherAuthCookie(entry.authCookie, ensuredCookie);
+
         const refreshEndpoint = `${baseOrigin}/api/watch/session/refresh-claim`;
+        const refreshBody = {
+          renewalToken: entry.renewalToken,
+          ...(entry.progressToken ? { progressToken: entry.progressToken } : {}),
+        };
+
         let cookieHeader = buildCookieHeader(didCookie, entry.authCookie);
-        let response = await gotScraping.post(refreshEndpoint, {
-          json: { renewalToken: entry.renewalToken },
+        let response = await upstreamPost(refreshEndpoint, {
+          json: refreshBody,
           headers: {
             Referer: `${baseOrigin}/`,
             Origin: baseOrigin,
             'Content-Type': 'application/json',
+            'Cache-Control': 'no-store',
             ...(cookieHeader ? { Cookie: cookieHeader } : {}),
           },
           responseType: 'json',
           throwHttpErrors: false,
         });
 
-        if (
-          response.statusCode === 401 &&
-          entry.authCookie &&
-          /(?:^|;\s*)refresh_token=/.test(entry.authCookie)
-        ) {
-          const updatedCookie = await refreshUpstreamAuth(baseOrigin, cookieHeader);
+        if (response.statusCode === 401) {
+          const updatedCookie = await ensureAuthCookieForOrigin(
+            baseOrigin,
+            entry.authCookie,
+            didCookie,
+            true,
+          );
           if (updatedCookie) {
             entry.authCookie = updatedCookie;
             cookieHeader = buildCookieHeader(didCookie, entry.authCookie);
-            response = await gotScraping.post(refreshEndpoint, {
-              json: { renewalToken: entry.renewalToken },
+            response = await upstreamPost(refreshEndpoint, {
+              json: refreshBody,
               headers: {
                 Referer: `${baseOrigin}/`,
                 Origin: baseOrigin,
                 'Content-Type': 'application/json',
+                'Cache-Control': 'no-store',
                 ...(cookieHeader ? { Cookie: cookieHeader } : {}),
               },
               responseType: 'json',
@@ -336,64 +770,93 @@ async function getOrRotateToken(
           entry.authCookie = mergeSetCookiesIntoCookieHeader(
             entry.authCookie,
             response.headers['set-cookie'],
+          );
+          serverSession.authCookie = pickFresherAuthCookie(
+            serverSession.authCookie,
+            entry.authCookie,
           );
         }
 
         const resBody = response.body;
         debugLog('📩 Refresh Claim Body:', JSON.stringify(resBody));
 
+        if (response.statusCode === 400) {
+          entry.renewalRejected = true;
+          debugLog('⛔ Claim refresh rejected (400). Disabling further claim renewals.');
+          return false;
+        }
+
         if (response.statusCode >= 200 && response.statusCode < 300 && resBody && resBody.claim) {
           entry.claim = resBody.claim;
           if (resBody.claimExpiresAt) entry.claimExpiresAt = Number(resBody.claimExpiresAt);
           if (resBody.renewalToken) entry.renewalToken = resBody.renewalToken;
+          if (resBody.progressToken) entry.progressToken = resBody.progressToken;
           if (resBody.redeemUrl) entry.redeemUrl = resBody.redeemUrl;
+          TOKEN_STORAGE.set(storageKey, entry);
+          TOKEN_STORAGE.set(entry.claim, entry);
           debugLog(`✅ Claim Refreshed! Valid until Unix: ${entry.claimExpiresAt}`);
+          return true;
         }
+        return false;
       } catch (e) {
         console.error('❌ Refresh Claim Failed:', e.message);
+        return false;
       }
-    }
+    };
 
-    // TAHAP 2: Redeem Token streaming (t=) jika token stream kadaluarsa (<= 30s)
-    if (entry.claim && (!entry.token || entry.expiresTokenAt < now + 30)) {
+    const doRedeem = async () => {
+      if (!entry.claim) return { ok: false, isClaimExpired: false };
+      if (!recordRedeemAttempt()) return { ok: false, isClaimExpired: false, capped: true };
+      attempted = true;
       debugLog('🔄 Stream token expired or close to expiration. Redeeming via claim...');
       try {
-        let targetRedeem = entry.redeemUrl || '/api/watch/session/redeem';
-        if (!targetRedeem.startsWith('http')) {
-          if (!targetRedeem.startsWith('/api/') && targetRedeem.startsWith('/watch/')) {
-            targetRedeem = '/api' + targetRedeem;
+        const targetRedeem = normalizeRedeemUrl(entry.redeemUrl, baseOrigin);
+        const sameOrigin = isSameOriginUrl(targetRedeem, baseOrigin);
+
+        let cookieHeader = '';
+        if (sameOrigin) {
+          const ensuredCookie = await ensureAuthCookieForOrigin(
+            baseOrigin,
+            entry.authCookie,
+            didCookie,
+            false,
+          );
+          if (ensuredCookie) {
+            entry.authCookie = pickFresherAuthCookie(entry.authCookie, ensuredCookie);
           }
-          targetRedeem = `${baseOrigin}${targetRedeem.startsWith('/') ? '' : '/'}${targetRedeem}`;
+          cookieHeader = buildCookieHeader(didCookie, entry.authCookie);
         }
 
-        let cookieHeader = buildCookieHeader(didCookie, entry.authCookie);
-        let response = await gotScraping.post(targetRedeem, {
+        let response = await upstreamPost(targetRedeem, {
           json: { claim: entry.claim, mode: 'browser' },
           headers: {
             Referer: `${baseOrigin}/`,
             Origin: baseOrigin,
             'Content-Type': 'application/json',
-            ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+            'Cache-Control': 'no-store',
+            ...(sameOrigin && cookieHeader ? { Cookie: cookieHeader } : {}),
           },
           responseType: 'json',
           throwHttpErrors: false,
         });
 
-        if (
-          response.statusCode === 401 &&
-          entry.authCookie &&
-          /(?:^|;\s*)refresh_token=/.test(entry.authCookie)
-        ) {
-          const updatedCookie = await refreshUpstreamAuth(baseOrigin, cookieHeader);
+        if (sameOrigin && response.statusCode === 401) {
+          const updatedCookie = await ensureAuthCookieForOrigin(
+            baseOrigin,
+            entry.authCookie,
+            didCookie,
+            true,
+          );
           if (updatedCookie) {
             entry.authCookie = updatedCookie;
             cookieHeader = buildCookieHeader(didCookie, entry.authCookie);
-            response = await gotScraping.post(targetRedeem, {
+            response = await upstreamPost(targetRedeem, {
               json: { claim: entry.claim, mode: 'browser' },
               headers: {
                 Referer: `${baseOrigin}/`,
                 Origin: baseOrigin,
                 'Content-Type': 'application/json',
+                'Cache-Control': 'no-store',
                 ...(cookieHeader ? { Cookie: cookieHeader } : {}),
               },
               responseType: 'json',
@@ -402,15 +865,25 @@ async function getOrRotateToken(
           }
         }
 
-        if (response.headers?.['set-cookie']) {
+        if (sameOrigin && response.headers?.['set-cookie']) {
           entry.authCookie = mergeSetCookiesIntoCookieHeader(
             entry.authCookie,
             response.headers['set-cookie'],
+          );
+          serverSession.authCookie = pickFresherAuthCookie(
+            serverSession.authCookie,
+            entry.authCookie,
           );
         }
 
         const resBody = response.body;
         debugLog('📩 Redeem Body:', JSON.stringify(resBody));
+
+        const isClaimExpired = sameOrigin
+          ? response.statusCode === 410
+          : response.statusCode === 401 ||
+            response.statusCode === 410 ||
+            response.statusCode === 422;
 
         if (response.statusCode >= 200 && response.statusCode < 300 && resBody && resBody.url) {
           const parsedUrl = new URL(resBody.url);
@@ -419,17 +892,49 @@ async function getOrRotateToken(
             entry.token = newToken;
             if (resBody.expiresAt) entry.expiresTokenAt = Number(resBody.expiresAt);
             else if (resBody.expiresTokenAt) entry.expiresTokenAt = Number(resBody.expiresTokenAt);
+            entry.lastFailureAt = 0;
             TOKEN_STORAGE.set(storageKey, entry);
             if (entry.claim) TOKEN_STORAGE.set(entry.claim, entry);
             debugLog(`✅ Stream Token Renewed! Expires at Unix: ${entry.expiresTokenAt}`);
+            return { ok: true, isClaimExpired: false, token: newToken };
           }
         }
+
+        return { ok: false, isClaimExpired, statusCode: response.statusCode };
       } catch (e) {
         console.error('❌ Redeem Token Failed:', e.message);
+        return { ok: false, isClaimExpired: false };
+      }
+    };
+
+    // TAHAP 1: Refresh Claim jika Claim mendekati kadaluarsa (<= 60s)
+    if (needProactiveClaim) {
+      await doRefreshClaim();
+    }
+
+    // TAHAP 2: Redeem Token streaming (t=) jika token stream kadaluarsa (<= 120s) atau dipaksa
+    const shouldRedeemNow = Boolean(
+      entry.claim &&
+        (forceRotate || !entry.token || entry.expiresTokenAt < now + PROACTIVE_RENEW_THRESHOLD_SEC),
+    );
+    if (shouldRedeemNow) {
+      let redeemResult = await doRedeem();
+      if (!redeemResult.ok && redeemResult.isClaimExpired && !entry.renewalRejected) {
+        const refreshedClaim = await doRefreshClaim();
+        if (refreshedClaim) {
+          redeemResult = await doRedeem();
+        }
+      }
+
+      if (redeemResult.ok) {
+        rotated = true;
+      } else {
+        failed = true;
+        entry.lastFailureAt = Date.now();
       }
     }
 
-    return entry.token;
+    return { token: entry.token, rotated, attempted, failed };
   };
 
   entry.inFlight = runRotation().finally(() => {
@@ -464,6 +969,7 @@ function fetchWithRetry(url, options = {}, attempt = 1) {
             res.resume();
             const err = new Error(`HTTP ${res.statusCode}`);
             err.statusCode = res.statusCode;
+            err.headers = res.headers;
             return reject(err);
           }
         }
@@ -508,6 +1014,9 @@ function syncToken(targetUrl, token) {
   try {
     const urlObj = new URL(targetUrl);
     urlObj.searchParams.set('t', token);
+    if (urlObj.pathname.startsWith('/v/')) {
+      urlObj.searchParams.set('pm', 'browser');
+    }
     return urlObj.toString();
   } catch {
     return targetUrl;
@@ -619,6 +1128,7 @@ function rewriteManifestToLocalProxy(
   claimExpiresAt,
   didCookie,
   authCookie,
+  progressToken,
 ) {
   const lines = data.split('\n');
   let result = '';
@@ -630,6 +1140,7 @@ function rewriteManifestToLocalProxy(
     if (redeemUrl) params += `&redeemUrl=${encodeURIComponent(redeemUrl)}`;
     if (expiresTokenAt) params += `&expiresTokenAt=${encodeURIComponent(expiresTokenAt)}`;
     if (renewalToken) params += `&renewalToken=${encodeURIComponent(renewalToken)}`;
+    if (progressToken) params += `&progressToken=${encodeURIComponent(progressToken)}`;
     if (claimExpiresAt) params += `&claimExpiresAt=${encodeURIComponent(claimExpiresAt)}`;
     if (didCookie) params += `&didCookie=${encodeURIComponent(didCookie)}`;
     if (authCookie) params += `&authCookie=${encodeURIComponent(authCookie)}`;
@@ -828,6 +1339,7 @@ app.get('/api/analyze', async (req, res) => {
       redeemUrl,
       expiresTokenAt,
       renewalToken,
+      progressToken,
       claimExpiresAt,
       didCookie,
       authCookie,
@@ -837,7 +1349,7 @@ app.get('/api/analyze', async (req, res) => {
 
     if (claim || renewalToken) {
       debugLog('⚙️ Session rotation check for analyze...');
-      const activeToken = await getOrRotateToken(
+      const rotation = await getOrRotateToken(
         claim,
         redeemUrl,
         expiresTokenAt,
@@ -846,9 +1358,11 @@ app.get('/api/analyze', async (req, res) => {
         didCookie,
         authCookie,
         masterUrl,
+        false,
+        progressToken,
       );
-      if (activeToken) {
-        masterUrl = syncToken(masterUrl, activeToken);
+      if (rotation?.token) {
+        masterUrl = syncToken(masterUrl, rotation.token);
       }
     }
 
@@ -906,6 +1420,7 @@ app.get('/api/deep-scan', async (req, res) => {
       redeemUrl,
       expiresTokenAt,
       renewalToken,
+      progressToken,
       claimExpiresAt,
       didCookie,
       authCookie,
@@ -914,7 +1429,7 @@ app.get('/api/deep-scan', async (req, res) => {
     const baseOrigin = getBaseOrigin(redeemUrl);
 
     if (claim || renewalToken) {
-      const activeToken = await getOrRotateToken(
+      const rotation = await getOrRotateToken(
         claim,
         redeemUrl,
         expiresTokenAt,
@@ -923,8 +1438,10 @@ app.get('/api/deep-scan', async (req, res) => {
         didCookie,
         authCookie,
         hlsUrl,
+        false,
+        progressToken,
       );
-      if (activeToken) hlsUrl = syncToken(hlsUrl, activeToken);
+      if (rotation?.token) hlsUrl = syncToken(hlsUrl, rotation.token);
     }
     await buildByteMap(
       hlsUrl,
@@ -954,14 +1471,16 @@ app.get(['/api/proxy-playlist', '/api/proxy-playlist/stream.m3u8'], async (req, 
       redeemUrl,
       expiresTokenAt,
       renewalToken,
+      progressToken,
       claimExpiresAt,
       didCookie,
       authCookie,
     } = req.query;
     const baseOrigin = getBaseOrigin(redeemUrl);
 
+    let initialRotation = { token: null, rotated: false, attempted: false, failed: false };
     if (claim || renewalToken) {
-      const activeToken = await getOrRotateToken(
+      initialRotation = await getOrRotateToken(
         claim,
         redeemUrl,
         expiresTokenAt,
@@ -970,9 +1489,11 @@ app.get(['/api/proxy-playlist', '/api/proxy-playlist/stream.m3u8'], async (req, 
         didCookie,
         authCookie,
         originalManifestUrl,
+        false,
+        progressToken,
       );
-      if (activeToken) {
-        originalManifestUrl = syncToken(originalManifestUrl, activeToken);
+      if (initialRotation?.token) {
+        originalManifestUrl = syncToken(originalManifestUrl, initialRotation.token);
       }
     }
 
@@ -983,8 +1504,12 @@ app.get(['/api/proxy-playlist', '/api/proxy-playlist/stream.m3u8'], async (req, 
         throwOnHttpError: true,
       });
     } catch (err) {
-      if ((err.statusCode === 401 || err.statusCode === 403) && (claim || renewalToken)) {
-        const rotatedToken = await getOrRotateToken(
+      if (
+        isRecoverablePlaybackStatus(err.statusCode, err.headers) &&
+        (claim || renewalToken) &&
+        !(initialRotation.attempted && initialRotation.failed)
+      ) {
+        const forced = await getOrRotateToken(
           claim,
           redeemUrl,
           expiresTokenAt,
@@ -994,9 +1519,10 @@ app.get(['/api/proxy-playlist', '/api/proxy-playlist/stream.m3u8'], async (req, 
           authCookie,
           originalManifestUrl,
           true,
+          progressToken,
         );
-        if (rotatedToken) {
-          originalManifestUrl = syncToken(originalManifestUrl, rotatedToken);
+        if (forced?.rotated && forced.token) {
+          originalManifestUrl = syncToken(originalManifestUrl, forced.token);
           manifestText = await fetchWithRetry(originalManifestUrl, {
             headers: getStreamHeaders(baseOrigin),
             throwOnHttpError: true,
@@ -1033,6 +1559,7 @@ app.get(['/api/proxy-playlist', '/api/proxy-playlist/stream.m3u8'], async (req, 
       claimExpiresAt,
       didCookie,
       authCookie,
+      progressToken,
     );
 
     res.set('Content-Type', 'application/vnd.apple.mpegurl').send(rebuildHLS);
@@ -1049,6 +1576,7 @@ app.get('/api/proxy-segment/:payload', async (req, res) => {
       redeemUrl,
       expiresTokenAt,
       renewalToken,
+      progressToken,
       claimExpiresAt,
       didCookie,
       authCookie,
@@ -1059,8 +1587,9 @@ app.get('/api/proxy-segment/:payload', async (req, res) => {
 
     let targetUrl = Buffer.from(hexStr, 'hex').toString('utf8');
 
+    let initialRotation = { token: null, rotated: false, attempted: false, failed: false };
     if (claim || renewalToken) {
-      const activeToken = await getOrRotateToken(
+      initialRotation = await getOrRotateToken(
         claim,
         redeemUrl,
         expiresTokenAt,
@@ -1069,9 +1598,11 @@ app.get('/api/proxy-segment/:payload', async (req, res) => {
         didCookie,
         authCookie,
         targetUrl,
+        false,
+        progressToken,
       );
-      if (activeToken) {
-        targetUrl = syncToken(targetUrl, activeToken);
+      if (initialRotation?.token) {
+        targetUrl = syncToken(targetUrl, initialRotation.token);
       }
     }
 
@@ -1086,9 +1617,12 @@ app.get('/api/proxy-segment/:payload', async (req, res) => {
 
     let stream = await fetchWithRetry(targetUrl, fetchOptions);
 
-    if ((stream.statusCode === 401 || stream.statusCode === 403) && (claim || renewalToken)) {
-      stream.resume();
-      const rotatedToken = await getOrRotateToken(
+    if (
+      isRecoverablePlaybackStatus(stream.statusCode, stream.headers) &&
+      (claim || renewalToken) &&
+      !(initialRotation.attempted && initialRotation.failed)
+    ) {
+      const forced = await getOrRotateToken(
         claim,
         redeemUrl,
         expiresTokenAt,
@@ -1098,9 +1632,11 @@ app.get('/api/proxy-segment/:payload', async (req, res) => {
         authCookie,
         targetUrl,
         true,
+        progressToken,
       );
-      if (rotatedToken) {
-        targetUrl = syncToken(targetUrl, rotatedToken);
+      if (forced?.rotated && forced.token) {
+        stream.resume();
+        targetUrl = syncToken(targetUrl, forced.token);
         stream = await fetchWithRetry(targetUrl, fetchOptions);
       }
     }
@@ -1129,6 +1665,7 @@ app.get('/api/download', async (req, res) => {
     redeemUrl,
     expiresTokenAt,
     renewalToken,
+    progressToken,
     claimExpiresAt,
     didCookie,
     authCookie,
@@ -1139,7 +1676,7 @@ app.get('/api/download', async (req, res) => {
   const baseOrigin = getBaseOrigin(redeemUrl);
 
   if (claim || renewalToken) {
-    const activeToken = await getOrRotateToken(
+    const rotation = await getOrRotateToken(
       claim,
       redeemUrl,
       expiresTokenAt,
@@ -1148,8 +1685,10 @@ app.get('/api/download', async (req, res) => {
       didCookie,
       authCookie,
       hlsUrl,
+      false,
+      progressToken,
     );
-    if (activeToken) hlsUrl = syncToken(hlsUrl, activeToken);
+    if (rotation?.token) hlsUrl = syncToken(hlsUrl, rotation.token);
   }
 
   let extraParams = '';
@@ -1157,6 +1696,7 @@ app.get('/api/download', async (req, res) => {
   if (redeemUrl) extraParams += `&redeemUrl=${encodeURIComponent(redeemUrl)}`;
   if (expiresTokenAt) extraParams += `&expiresTokenAt=${encodeURIComponent(expiresTokenAt)}`;
   if (renewalToken) extraParams += `&renewalToken=${encodeURIComponent(renewalToken)}`;
+  if (progressToken) extraParams += `&progressToken=${encodeURIComponent(progressToken)}`;
   if (claimExpiresAt) extraParams += `&claimExpiresAt=${encodeURIComponent(claimExpiresAt)}`;
   if (didCookie) extraParams += `&didCookie=${encodeURIComponent(didCookie)}`;
   if (authCookie) extraParams += `&authCookie=${encodeURIComponent(authCookie)}`;
@@ -1278,7 +1818,7 @@ app.get('/api/download', async (req, res) => {
       let segUrl = segments[i].url;
 
       if (claim || renewalToken) {
-        const activeToken = await getOrRotateToken(
+        const rotation = await getOrRotateToken(
           claim,
           redeemUrl,
           expiresTokenAt,
@@ -1287,9 +1827,11 @@ app.get('/api/download', async (req, res) => {
           didCookie,
           authCookie,
           segUrl,
+          false,
+          progressToken,
         );
-        if (activeToken) {
-          segUrl = syncToken(segUrl, activeToken);
+        if (rotation?.token) {
+          segUrl = syncToken(segUrl, rotation.token);
         }
       }
 
@@ -1456,7 +1998,7 @@ app.use('/api/sync', syncRouter);
 
 function shutdownSync() {
   try {
-    syncRouter.close();
+    return syncRouter.close();
   } catch {}
 }
 process.once('SIGINT', shutdownSync);
@@ -1485,6 +2027,7 @@ app.get('/', (req, res) => {
   const claim = escapeHtml(data.claim || '');
   const redeemUrl = escapeHtml(data.redeemUrl || '');
   const renewalToken = escapeHtml(data.renewalToken || '');
+  const progressToken = escapeHtml(data.progressToken || '');
   const expiresTokenAt = escapeHtml(data.expiresTokenAt || data.expiresAt || '');
   const claimExpiresAt = escapeHtml(data.claimExpiresAt || '');
   const didCookie = escapeHtml(data.didCookie || '');
@@ -1547,7 +2090,7 @@ app.get('/', (req, res) => {
         #log { font-size: 10px; color: var(--text-dim); margin-top: 6px; letter-spacing: 0.05em; min-height: 14px; }
         .footer-notice { margin-top: 24px; padding: 10px 14px; border: 1px dashed var(--border); border-radius: 8px; font-size: 10px; color: var(--text-muted); letter-spacing: 0.08em; text-align: center; }
         .footer-notice strong { color: var(--text-dim); }
-        #u, #subLink, #claim, #redeemUrl, #renewalToken, #expiresTokenAt, #claimExpiresAt, #didCookie, #authCookie { display: none; }
+        #u, #subLink, #claim, #redeemUrl, #renewalToken, #progressToken, #expiresTokenAt, #claimExpiresAt, #didCookie, #authCookie { display: none; }
     </style>
 </head>
 <body>
@@ -1564,6 +2107,7 @@ app.get('/', (req, res) => {
         <div id="claim">${claim}</div>
         <div id="redeemUrl">${redeemUrl}</div>
         <div id="renewalToken">${renewalToken}</div>
+        <div id="progressToken">${progressToken}</div>
         <div id="expiresTokenAt">${expiresTokenAt}</div>
         <div id="claimExpiresAt">${claimExpiresAt}</div>
         <div id="didCookie">${didCookie || ''}</div>
@@ -1646,6 +2190,7 @@ app.get('/', (req, res) => {
         const claimData = document.getElementById('claim').textContent.trim();
         const redeemData = document.getElementById('redeemUrl').textContent.trim();
         const renewalData = document.getElementById('renewalToken').textContent.trim();
+        const progressData = document.getElementById('progressToken').textContent.trim();
         const expiresTokenData = document.getElementById('expiresTokenAt').textContent.trim();
         const claimExpiresData = document.getElementById('claimExpiresAt').textContent.trim();
         const didCookie = document.getElementById('didCookie').textContent.trim();
@@ -1655,6 +2200,7 @@ app.get('/', (req, res) => {
         if (claimData) extraParams += \`&claim=\${encodeURIComponent(claimData)}\`;
         if (redeemData) extraParams += \`&redeemUrl=\${encodeURIComponent(redeemData)}\`;
         if (renewalData) extraParams += \`&renewalToken=\${encodeURIComponent(renewalData)}\`;
+        if (progressData) extraParams += \`&progressToken=\${encodeURIComponent(progressData)}\`;
         if (expiresTokenData) extraParams += \`&expiresTokenAt=\${encodeURIComponent(expiresTokenData)}\`;
         if (claimExpiresData) extraParams += \`&claimExpiresAt=\${encodeURIComponent(claimExpiresData)}\`;
         if (didCookie) extraParams += \`&didCookie=\${encodeURIComponent(didCookie)}\`;
@@ -1775,6 +2321,34 @@ app.get('/health', (req, res) => {
   res.status(200).send('ok');
 });
 
-app.listen(PORT, () => {
-  console.log(`🚀 Vortex Bridge v11.3 + Internal Tor Operational on Port ${PORT}`);
-});
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`🚀 Vortex Bridge v11.3 + Internal Tor Operational on Port ${PORT}`);
+  });
+}
+
+module.exports = {
+  app,
+  AUTH_CLIENT_VERSION,
+  PROACTIVE_RENEW_THRESHOLD_SEC,
+  TOKEN_STORAGE,
+  SERVER_AUTH_SESSIONS,
+  setUpstreamRequester,
+  parseJwtExp,
+  pickFresherAuthCookie,
+  normalizeRedeemUrl,
+  isExternalPentosRedeemUrl,
+  getBaseOrigin,
+  isSameOriginUrl,
+  isRecoverablePlaybackStatus,
+  syncToken,
+  refreshUpstreamAuth,
+  loginServerAuth,
+  ensureAuthCookieForOrigin,
+  getOrRotateToken,
+  async closeResources() {
+    await shutdownSync();
+    httpAgent.destroy();
+    httpsAgent.destroy();
+  },
+};
