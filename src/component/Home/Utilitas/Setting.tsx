@@ -5,7 +5,7 @@ import { reloadAppAsync } from 'expo';
 import * as DocumentPicker from 'expo-document-picker';
 import { AudioMixingMode } from 'expo-video';
 import moment from 'moment';
-import { JSX, memo, useCallback, useRef, useState } from 'react';
+import { JSX, memo, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Appearance,
   ColorSchemeName,
@@ -31,6 +31,8 @@ import { createDocument } from 'react-native-saf-x';
 import { TouchableOpacity } from '@/component/misc/TouchableOpacityRNGH';
 import { HistoryJSON } from '@/types/historyJSON';
 import { UtilsStackNavigator } from '@/types/navigation';
+import { clearHistoryDatabaseCache } from '@component/Home/Saya/History';
+import { SyncService, SyncStateSnapshot } from '@utils/sync/syncService';
 import watchLaterJSON from '@/types/watchLaterJSON';
 import ReText from '@component/misc/ReText';
 import defaultDatabaseValue from '@misc/defaultDatabaseValue.json';
@@ -59,8 +61,13 @@ interface SettingsData {
 
 type Props = NativeStackScreenProps<UtilsStackNavigator, 'Setting'>;
 
-function Setting(_props: Props) {
+function Setting(props: Props) {
   const theme = useTheme();
+  const [syncSnap, setSyncSnap] = useState<SyncStateSnapshot>(() => SyncService.getSnapshot());
+  useEffect(() => {
+    SyncService.init().catch(() => {});
+    return SyncService.subscribe(setSyncSnap);
+  }, []);
   const enableBatteryTimeInfo = useKeyValueIfFocused('enableBatteryTimeInfo');
 
   const appTheme = useKeyValueIfFocused('colorScheme');
@@ -73,6 +80,7 @@ function Setting(_props: Props) {
   const batteryTimeSwitchHandler = useCallback(() => {
     const newValue = String(!batteryTimeInfoSwitch);
     DatabaseManager.set('enableBatteryTimeInfo', newValue);
+    SyncService.recordSettingChange('enableBatteryTimeInfo', newValue);
   }, [batteryTimeInfoSwitch]);
 
   const nowPlayingNotificationSwitch = useModifiedKeyValueIfFocused(
@@ -82,6 +90,7 @@ function Setting(_props: Props) {
   const nowPlayingNotificationSwitchHandler = useCallback(() => {
     const newValue = String(!nowPlayingNotificationSwitch);
     DatabaseManager.set('enableNowPlayingNotification', newValue);
+    SyncService.recordSettingChange('enableNowPlayingNotification', newValue);
   }, [nowPlayingNotificationSwitch]);
 
   const [modalVisible, setModalVisible] = useState(false);
@@ -214,6 +223,8 @@ function Setting(_props: Props) {
             }
           }
         }
+        clearHistoryDatabaseCache();
+        SyncService.onExternalDataImported();
         DialogManager.alert('Restore berhasil!', 'Kamu berhasil kembali ke backup sebelumnya!');
       } catch (e: any) {
         DialogManager.alert('Restore gagal!', e.message);
@@ -252,6 +263,7 @@ function Setting(_props: Props) {
                 Appearance.setColorScheme('unspecified');
               }
               DatabaseManager.set('colorScheme', data);
+              SyncService.recordSettingChange('colorScheme', data);
             }}>
             {DROPDOWN_THEME_DATA.map(a => {
               return <Picker.Item key={a.label} label={a.label} value={a.value} />;
@@ -280,6 +292,7 @@ function Setting(_props: Props) {
             onValueChange={data => {
               if (data === null) return;
               DatabaseManager.set('audioMixingMode', data);
+              SyncService.recordSettingChange('audioMixingMode', data);
             }}>
             {DROPDOWN_AUDIOMIXING_DATA.map(a => {
               return <Picker.Item key={a.label} label={a.label} value={a.value} />;
@@ -311,6 +324,20 @@ function Setting(_props: Props) {
         />
       ),
       handler: nowPlayingNotificationSwitchHandler,
+    },
+    {
+      title: 'Sinkronisasi perangkat',
+      description: syncSnap.linked
+        ? syncSnap.status === 'syncing'
+          ? 'Sedang menyinkronkan data...'
+          : syncSnap.lastSyncAt
+            ? `Tertaut, terakhir sinkron ${moment(syncSnap.lastSyncAt).format('DD/MM/YYYY HH:mm')}`
+            : 'Tertaut, siap disinkronkan'
+        : 'Tautkan HP, TV, dan AniFlix Windows pakai kode 8 karakter',
+      iconName: 'exchange',
+      handler: () => {
+        (props.navigation as any).navigate('SyncSettings');
+      },
     },
     {
       title: 'Cadangkan data',

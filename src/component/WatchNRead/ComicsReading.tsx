@@ -16,6 +16,7 @@ import WebView, { WebViewMessageEvent } from 'react-native-webview';
 import { RootStackNavigator } from '@/types/navigation';
 import DialogManager from '@utils/dialogManager';
 import setHistory from '@utils/historyControl';
+import { SyncService } from '@utils/sync/syncService';
 import { getComicsReading } from '@utils/scrapers/comicsv2';
 import { getKomikuReading } from '@utils/scrapers/komiku';
 import {
@@ -38,6 +39,12 @@ export default function ComicsReading(props: Props) {
 
   const abortController = useRef<AbortController>(null);
   const imageFetchOnRNAbortController = useRef<AbortController>(null);
+
+  useEffect(() => {
+    return () => {
+      SyncService.onPlaybackExit().catch(() => {});
+    };
+  }, []);
 
   useFocusEffect(
     useCallback(() => {

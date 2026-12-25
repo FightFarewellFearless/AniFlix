@@ -39,6 +39,7 @@ import { Picker, PickerRef } from '@expo/ui/community/picker';
 import { useBackHandler } from '@hooks/useBackHandler';
 import { useFocusEffect } from '@react-navigation/core';
 import { useKeyValueIfFocused } from '@utils/DatabaseManager';
+import { SyncService } from '@utils/sync/syncService';
 import DialogManager from '@utils/dialogManager';
 import {
   FILM_BASE_URL,
@@ -154,6 +155,11 @@ function Video_Film(props: Props) {
 
   const currentLink = useRef(props.route.params.link);
   const firstTimeLoad = useRef(true);
+  useEffect(() => {
+    return () => {
+      SyncService.onPlaybackExit().catch(() => {});
+    };
+  }, []);
   const videoRef = useRef<VideoView>(null);
   const playerRef = useRef<PlayerRef>(null);
 

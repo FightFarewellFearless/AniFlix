@@ -9,6 +9,7 @@ const crypto = require('crypto');
 const { URL } = require('url');
 const { execSync, spawn } = require('child_process');
 const { Transform } = require('stream');
+const { createSyncRouter } = require('./syncModule');
 
 let gotScraping;
 
@@ -1447,6 +1448,19 @@ app.get('/api/getComicsDownload/:id', async (req, res) => {
   }
   archive.finalize();
 });
+
+const syncRouter = createSyncRouter({
+  dbPath: process.env.SYNC_DB_PATH || './data/sync.db',
+});
+app.use('/api/sync', syncRouter);
+
+function shutdownSync() {
+  try {
+    syncRouter.close();
+  } catch {}
+}
+process.once('SIGINT', shutdownSync);
+process.once('SIGTERM', shutdownSync);
 
 // ==========================================
 // 6. FRONTEND HTML

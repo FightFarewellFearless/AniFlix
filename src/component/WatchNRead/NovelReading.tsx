@@ -18,6 +18,7 @@ import WebView, { WebViewMessageEvent } from 'react-native-webview';
 import { RootStackNavigator } from '@/types/navigation';
 import DialogManager from '@utils/dialogManager';
 import setHistory from '@utils/historyControl';
+import { SyncService } from '@utils/sync/syncService';
 import { getNovelReading } from '@utils/scrapers/novel';
 
 type Props = NativeStackScreenProps<RootStackNavigator, 'NovelReading'>;
@@ -27,6 +28,12 @@ export default function NovelReading(props: Props) {
   const colorScheme = useColorScheme();
   const webViewRef = useRef<WebView>(null);
   const abortController = useRef<AbortController>(null);
+
+  useEffect(() => {
+    return () => {
+      SyncService.onPlaybackExit().catch(() => {});
+    };
+  }, []);
 
   useFocusEffect(
     useCallback(() => {

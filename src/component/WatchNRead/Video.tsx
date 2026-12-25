@@ -43,6 +43,7 @@ import { Picker, PickerRef } from '@expo/ui/community/picker';
 import { useBackHandler } from '@hooks/useBackHandler';
 import AnimeAPI from '@utils/AnimeAPI';
 import { useKeyValueIfFocused } from '@utils/DatabaseManager';
+import { SyncService } from '@utils/sync/syncService';
 import deviceUserAgent from '@utils/deviceUserAgent';
 import DialogManager from '@utils/dialogManager';
 import {
@@ -88,6 +89,11 @@ function Video(props: Props) {
   const downloadSource = useRef<string[]>([]);
   const currentLink = useRef(props.route.params.link);
   const firstTimeLoad = useRef(true);
+  useEffect(() => {
+    return () => {
+      SyncService.onPlaybackExit().catch(() => {});
+    };
+  }, []);
   const videoRef = useRef<VideoView>(null);
   const playerRef = useRef<PlayerRef>(null);
   const webviewRef = useRef<WebView>(null);

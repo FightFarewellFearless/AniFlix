@@ -11,6 +11,7 @@ import { AndroidSoftInputModes, KeyboardController } from 'react-native-keyboard
 import { useTheme } from 'react-native-paper';
 import { EpisodeBaruHomeContext } from '../../misc/context';
 import { HomeNavigator, RootStackNavigator } from '../../types/navigation';
+import { SyncService } from '@utils/sync/syncService';
 
 let EpisodeBaruHome: React.ComponentType<any>;
 let Search: React.ComponentType<any>;
@@ -80,6 +81,9 @@ function BottomTabs(props: Props) {
       setAnimeData?.(props.route.params.data);
     });
   }, [props.route.params.data, setAnimeData]);
+  useEffect(() => {
+    SyncService.onAppForeground().catch(() => {});
+  }, []);
   useFocusEffect(
     useCallback(() => {
       KeyboardController.setInputMode(AndroidSoftInputModes.SOFT_INPUT_ADJUST_PAN);

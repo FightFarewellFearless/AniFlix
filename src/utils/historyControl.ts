@@ -2,6 +2,8 @@ import { HistoryItemKey } from '@/types/databaseTarget';
 import { HistoryAdditionalData, HistoryJSON } from '@/types/historyJSON';
 import { RootStackNavigator } from '@/types/navigation';
 import { DatabaseManager } from './DatabaseManager';
+import { canonicalMediaKey } from './sync/syncMerge';
+import { SyncService } from './sync/syncService';
 import { ComicsReading } from './scrapers/comicsv2';
 import { FilmDetail_Stream } from './scrapers/film';
 import { KomikuReading } from './scrapers/komiku';
@@ -87,7 +89,7 @@ async function setHistory(
 
     DatabaseManager.set('historyKeyCollectionsOrder', JSON.stringify(keyOrder));
   }
-  DatabaseManager.set(
+    DatabaseManager.set(
     dataKey,
     JSON.stringify({
       ...additionalData,
@@ -100,6 +102,10 @@ async function setHistory(
       isComics,
       isNovel,
     }),
+  );
+  SyncService.recordHistoryMutation(
+    canonicalMediaKey({ title, isComics, isMovie, isNovel }),
+    skipUpdateDate,
   );
 }
 

@@ -35,8 +35,22 @@ import useGlobalStyles, { darkText } from '@assets/style';
 import ImageLoading from '@component/misc/ImageLoading';
 import { DatabaseManager, useModifiedKeyValueIfFocused } from '@utils/DatabaseManager';
 import DialogManager from '@utils/dialogManager';
+import { canonicalKeyFromHistoryStorageKey } from '@utils/sync/syncMerge';
+import { SyncService } from '@utils/sync/syncService';
 
 export const HistoryDatabaseCache = new Map<HistoryItemKey, HistoryJSON>();
+
+export function clearHistoryDatabaseCache(keys?: string[]) {
+  if (!keys || keys.length === 0) {
+    HistoryDatabaseCache.clear();
+    return;
+  }
+  for (const key of keys) {
+    HistoryDatabaseCache.delete(key as HistoryItemKey);
+  }
+}
+
+SyncService.registerHistoryCacheInvalidator(clearHistoryDatabaseCache);
 
 const AnimatedFlashList = Animated.createAnimatedComponent(
   FlashList as typeof FlashList<HistoryItemKey>,
@@ -129,6 +143,10 @@ function History(props: Props) {
       DatabaseManager.set('historyKeyCollectionsOrder', JSON.stringify(keyOrder));
       DatabaseManager.delete(key);
       HistoryDatabaseCache.delete(key);
+      const canonicalKey = canonicalKeyFromHistoryStorageKey(key);
+      if (canonicalKey) {
+        SyncService.recordHistoryDeletion(canonicalKey);
+      }
     }
   }, []);
 

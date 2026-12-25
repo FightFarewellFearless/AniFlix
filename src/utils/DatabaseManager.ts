@@ -45,6 +45,38 @@ export class DatabaseManager {
     this.#event.emit('valueChanged', key);
   }
 
+  static async getRaw(key: string): Promise<string | null> {
+    return SQLiteKV.getItem(key);
+  }
+  static getRawSync(key: string): string | null {
+    return SQLiteKV.getItemSync(key);
+  }
+
+  /**
+   * Writes entries atomically via multiSet before deleting removed keys so a crash mid-sync
+   * never leaves historyKeyCollectionsOrder pointing at missing items.
+   */
+  static async setBatch(entries: Record<string, string>, deleteKeys: string[] = []) {
+    const pairs = Object.entries(entries);
+    const orderedPairs = pairs.sort(([a], [b]) => {
+      if (a === 'historyKeyCollectionsOrder') return 1;
+      if (b === 'historyKeyCollectionsOrder') return -1;
+      return 0;
+    });
+    if (orderedPairs.length > 0) {
+      await SQLiteKV.multiSet(orderedPairs);
+    }
+    if (deleteKeys.length > 0) {
+      await SQLiteKV.multiRemove(deleteKeys);
+    }
+    for (const [key] of orderedPairs) {
+      this.#event.emit('valueChanged', key);
+    }
+    for (const key of deleteKeys) {
+      this.#event.emit('valueChanged', key);
+    }
+  }
+
   static async getDataForBackup(): Promise<AppDatabase> {
     const historyKeyOrder: HistoryItemKey[] = JSON.parse(
       (await this.get('historyKeyCollectionsOrder')) ?? '[]',

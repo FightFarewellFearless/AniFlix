@@ -36,6 +36,7 @@ import { TouchableOpacity } from '@component/misc/TouchableOpacityRNGH';
 import AnimeAPI from '@utils/AnimeAPI';
 import { DatabaseManager, useModifiedKeyValueIfFocused } from '@utils/DatabaseManager';
 import DialogManager from '@utils/dialogManager';
+import { SyncService } from '@utils/sync/syncService';
 import { Movies, searchMovie } from '@utils/scrapers/animeMovie';
 import { ComicsSearch, comicsSearch } from '@utils/scrapers/comicsv2';
 import { SearchResult, searchFilm } from '@utils/scrapers/film';
@@ -200,6 +201,7 @@ function Search(props: Props) {
           }
           searchHistory.unshift(searchText.trim());
           DatabaseManager.set('searchHistory', JSON.stringify(searchHistory));
+          SyncService.recordSearchUpsert(searchText.trim());
           setLoading(false);
         })
         .catch(handleError);
@@ -220,6 +222,7 @@ function Search(props: Props) {
           }
           searchHistory.unshift(searchText.trim());
           DatabaseManager.set('searchHistory', JSON.stringify(searchHistory));
+          SyncService.recordSearchUpsert(searchText.trim());
           setLoading(false);
         })
         .catch(handleError);
@@ -239,6 +242,7 @@ function Search(props: Props) {
           }
           searchHistory.unshift(searchText.trim());
           DatabaseManager.set('searchHistory', JSON.stringify(searchHistory));
+          SyncService.recordSearchUpsert(searchText.trim());
           setCurrentSearchQuery(searchText.trim());
           setLoading(false);
         });
@@ -292,6 +296,7 @@ function Search(props: Props) {
           }
           searchHistory.unshift(searchText.trim());
           DatabaseManager.set('searchHistory', JSON.stringify(searchHistory));
+          SyncService.recordSearchUpsert(searchText.trim());
           setCurrentSearchQuery(searchText.trim());
           setLoading(false);
         });
@@ -312,6 +317,7 @@ function Search(props: Props) {
           }
           searchHistory.unshift(searchText.trim());
           DatabaseManager.set('searchHistory', JSON.stringify(searchHistory));
+          SyncService.recordSearchUpsert(searchText.trim());
           setCurrentSearchQuery(searchText.trim());
           setLoading(false);
         });
@@ -878,6 +884,7 @@ function HistoryList({
                 ).filter((_, i) => i !== index),
               ),
             );
+            SyncService.recordSearchDeletion(item);
           }}>
           <Icon name="times" size={25} color="#ff0f0f" />
         </TouchableOpacityReactNative>

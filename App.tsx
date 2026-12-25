@@ -50,6 +50,7 @@ import { CFBypassIsOpenContext, setWebViewOpen } from '@utils/CFBypass';
 import SetupComics1 from '@utils/comics1SessionFetcher/SetupComics1.tsx';
 import { DatabaseManager } from '@utils/DatabaseManager';
 import DialogManager from '@utils/dialogManager';
+import { SyncService } from '@utils/sync/syncService';
 import { turnstileSolver } from '@utils/turnstile';
 import { TVDialog } from '@/misc/TVDialog';
 
@@ -95,6 +96,7 @@ let TurnstileWebView: React.ComponentType<any>;
 let Connecting: React.ComponentType<any>;
 let FromUrl: React.ComponentType<any>;
 let SeeMore: React.ComponentType<any>;
+let SyncSettings: React.ComponentType<any>;
 
 if (__DEV__) {
   CbzReader = require('@component/WatchNRead/CbzReader.tsx').default;
@@ -115,6 +117,7 @@ if (__DEV__) {
   Connecting = require('@component/Loading Screen/Connect').default;
   FromUrl = require('@component/Loading Screen/FromUrl').default;
   SeeMore = require('@component/Home/SeeMore').default;
+  SyncSettings = require('@component/Home/Utilitas/SyncSettings').default;
 } else {
   CbzReader = lazy(() => import('@component/WatchNRead/CbzReader.tsx'));
   AniDetail = lazy(() => import('@component/EpisodeDetail/AniDetail'));
@@ -134,6 +137,7 @@ if (__DEV__) {
   Connecting = lazy(() => import('@component/Loading Screen/Connect'));
   FromUrl = lazy(() => import('@component/Loading Screen/FromUrl'));
   SeeMore = lazy(() => import('@component/Home/SeeMore'));
+  SyncSettings = lazy(() => import('@component/Home/Utilitas/SyncSettings'));
 }
 
 SplashScreen.preventAutoHideAsync();
@@ -244,6 +248,11 @@ const screens: Screens = [
     options: { headerShown: true },
   },
   {
+    name: 'SyncSettings',
+    component: withSuspenseAndSafeArea(SyncSettings, false),
+    options: { headerShown: true, headerTitle: 'Sinkronisasi Perangkat' },
+  },
+  {
     name: 'ErrorScreen',
     component: ErrorScreen,
   },
@@ -329,7 +338,13 @@ function App() {
     // Free the WebView engine when the app is not visible. Never do this while a
     // token request is in flight: the user may be solving an interactive challenge.
     const subscription = AppState.addEventListener('change', state => {
-      if (state !== 'background' || turnstilePendingRef.current) return;
+      if (state === 'active') {
+        SyncService.onAppForeground().catch(() => {});
+        return;
+      }
+      if (state !== 'background') return;
+      SyncService.onAppBackground().catch(() => {});
+      if (turnstilePendingRef.current) return;
       clearTurnstileIdleTimer();
       setTurnstileSession(null);
     });

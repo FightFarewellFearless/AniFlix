@@ -104,6 +104,7 @@ type RootStackNavigator = {
   SeeMore: {
     type: 'AnimeList' | 'MovieList' | 'ComicsList' | 'FilmList' | 'SeriesList' | 'NovelList';
   };
+  SyncSettings: undefined;
   ErrorScreen: { error: Error };
 };
 
