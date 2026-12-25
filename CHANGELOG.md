@@ -1,3 +1,9 @@
+# v2.2.0-LTS_JS-21 (25-Desember-2026)
+## Ditambahkan
+- **Sinkronisasi Perangkat (Cross-Device Sync)**: Sinkronisasi data antar perangkat (Android & Windows) dengan enkripsi end-to-end melalui kode pairing, dilengkapi halaman pengaturan **Sinkronisasi Perangkat**, tombol status & sinkronisasi cepat di tab **Saya**, pilihan cakupan data (riwayat tonton & baca, tonton nanti, riwayat pencarian, dan pengaturan umum), opsi penyelesaian konflik data awal, serta sinkronisasi otomatis saat membuka/menutup aplikasi dan setelah perubahan data.
+## Ditingkatkan
+- **Optimasi Penulisan Penyimpanan Sinkronisasi**: Operasi sinkronisasi dan `DatabaseManager` kini membandingkan data sebelum menulis sehingga hanya entri yang benar-benar berubah yang disimpan ke SQLite, mengurangi penulisan berlebih ke penyimpanan perangkat.
+- **[Film] Rotasi Token & `progressToken`**: Menambahkan dukungan `progressToken` serta meningkatkan mekanisme pembaruan klaim dan rotasi token streaming secara proaktif (beserta pengaman batas permintaan dan sinkronisasi waktu server) pada pemutar film dan `vortexbridge` agar pemutaran film lebih stabil tanpa gangguan token kedaluwarsa.
 # v2.2.0-LTS_JS-20 (24-Desember-2026)
 ## Diperbaiki
 - [Film] Pemilihan resolusi yang hanya punya 1 pilihan yaitu 'Auto' atau terdapat 3 'Auto'
