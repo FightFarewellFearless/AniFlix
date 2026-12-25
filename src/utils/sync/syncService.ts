@@ -728,14 +728,22 @@ export class SyncServiceImpl {
       this.meta.historyClearedAllAt = payload.sections.history.clearedAllAt;
 
       for (const row of sortedHistory) {
-        entries[row.storageKey] = JSON.stringify(row.item);
+        const serialized = JSON.stringify(row.item);
+        const existing = await this.storage.getRaw(row.storageKey);
+        if (existing !== serialized) {
+          entries[row.storageKey] = serialized;
+          touchedHistoryKeys.push(row.storageKey);
+        }
         nextOrder.push(row.storageKey);
         nextStorageKeySet.add(row.storageKey);
-        touchedHistoryKeys.push(row.storageKey);
         this.meta.historyUpdatedAt[row.cKey] = row.updatedAt;
       }
 
-      entries.historyKeyCollectionsOrder = JSON.stringify(nextOrder);
+      const nextOrderSerialized = JSON.stringify(nextOrder);
+      const existingOrder = await this.storage.getRaw('historyKeyCollectionsOrder');
+      if (existingOrder !== nextOrderSerialized) {
+        entries.historyKeyCollectionsOrder = nextOrderSerialized;
+      }
 
       for (const oldKey of existingHistoryKeys) {
         if (!nextStorageKeySet.has(oldKey)) {
@@ -754,7 +762,10 @@ export class SyncServiceImpl {
         }))
         .sort((a, b) => b.item.date - a.item.date);
 
-      entries.watchLater = JSON.stringify(sortedWl.map(r => r.item));
+      const nextWlSerialized = JSON.stringify(sortedWl.map(r => r.item));
+      if ((await this.storage.getRaw('watchLater')) !== nextWlSerialized) {
+        entries.watchLater = nextWlSerialized;
+      }
       this.meta.watchLaterUpdatedAt = {};
       this.meta.watchLaterTombstones = { ...payload.sections.watchLater.tombstones };
       this.meta.watchLaterClearedAllAt = payload.sections.watchLater.clearedAllAt;
@@ -768,7 +779,10 @@ export class SyncServiceImpl {
         .sort((a, b) => b.updatedAt - a.updatedAt)
         .slice(0, MAX_SEARCH_HISTORY);
 
-      entries.searchHistory = JSON.stringify(sortedSearch.map(s => s.query));
+      const nextSearchSerialized = JSON.stringify(sortedSearch.map(s => s.query));
+      if ((await this.storage.getRaw('searchHistory')) !== nextSearchSerialized) {
+        entries.searchHistory = nextSearchSerialized;
+      }
       this.meta.searchUpdatedAt = {};
       this.meta.searchTombstones = { ...payload.sections.searchHistory.tombstones };
       this.meta.searchClearedAllAt = payload.sections.searchHistory.clearedAllAt;
@@ -782,20 +796,30 @@ export class SyncServiceImpl {
         const entry = payload.sections.settings.values[key];
         if (!entry) continue;
         const normalized = normalizeSettingValue(key, entry.value);
-        entries[key] = normalized;
-        this.meta.settingsUpdatedAt[key] = entry.updatedAt;
-        if (key === 'colorScheme') {
-          this.storage.applyColorScheme?.(normalized as 'auto' | 'light' | 'dark');
+        if ((await this.storage.getRaw(key)) !== normalized) {
+          entries[key] = normalized;
+          if (key === 'colorScheme') {
+            this.storage.applyColorScheme?.(normalized as 'auto' | 'light' | 'dark');
+          }
         }
+        this.meta.settingsUpdatedAt[key] = entry.updatedAt;
       }
     }
 
-    entries[SYNC_META_KEY] = JSON.stringify(this.meta);
+    const nextMetaSerialized = JSON.stringify(this.meta);
+    if ((await this.storage.getRaw(SYNC_META_KEY)) !== nextMetaSerialized) {
+      entries[SYNC_META_KEY] = nextMetaSerialized;
+    }
     if (this.config) {
-      entries[SYNC_CONFIG_KEY] = JSON.stringify(this.config);
+      const nextConfigSerialized = JSON.stringify(this.config);
+      if ((await this.storage.getRaw(SYNC_CONFIG_KEY)) !== nextConfigSerialized) {
+        entries[SYNC_CONFIG_KEY] = nextConfigSerialized;
+      }
     }
 
-    await this.storage.setBatch(entries, deleteKeys);
+    if (Object.keys(entries).length > 0 || deleteKeys.length > 0) {
+      await this.storage.setBatch(entries, deleteKeys);
+    }
     if (touchedHistoryKeys.length > 0) {
       this.cacheInvalidator?.(touchedHistoryKeys);
       this.storage.invalidateHistoryCache?.(touchedHistoryKeys);
@@ -970,9 +994,9 @@ export class SyncServiceImpl {
       }
 
       if (getRes.data.upToDate === true && !hadDirtyChanges) {
+        // Skip persisting lastSyncAt on no-op checks to avoid unnecessary eMMC/UFS writes.
         cfg.lastSyncAt = this.nowServerMs();
         this.status = 'idle';
-        await this.persistState();
         this.emit();
         return { ok: true, upToDate: true, ...countMeaningfulItems(localPayload) };
       }

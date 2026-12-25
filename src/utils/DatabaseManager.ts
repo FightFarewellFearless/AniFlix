@@ -53,12 +53,20 @@ export class DatabaseManager {
   }
 
   /**
-   * Writes entries atomically via multiSet before deleting removed keys so a crash mid-sync
-   * never leaves historyKeyCollectionsOrder pointing at missing items.
+   * Diffs against current stored values and writes only changed entries before removing deleted
+   * keys, reducing eMMC/UFS writes and keeping historyKeyCollectionsOrder consistent on crashes.
    */
   static async setBatch(entries: Record<string, string>, deleteKeys: string[] = []) {
-    const pairs = Object.entries(entries);
-    const orderedPairs = pairs.sort(([a], [b]) => {
+    const keys = Object.keys(entries);
+    let changedPairs: [string, string][] = [];
+    if (keys.length > 0) {
+      const existingRows = await SQLiteKV.multiGet(keys);
+      const existingMap = new Map<string, string | null>(existingRows);
+      changedPairs = keys
+        .filter(key => existingMap.get(key) !== entries[key])
+        .map(key => [key, entries[key]] as [string, string]);
+    }
+    const orderedPairs = changedPairs.sort(([a], [b]) => {
       if (a === 'historyKeyCollectionsOrder') return 1;
       if (b === 'historyKeyCollectionsOrder') return -1;
       return 0;

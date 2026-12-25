@@ -299,4 +299,122 @@ describe('RN SyncService end-to-end against live syncModule server', () => {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  test('writes only changed items on pull and performs zero disk writes when upToDate', async () => {
+    let fakeNow = 1_760_000_000_000;
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aniflix-rn-sync-delta-'));
+    const syncRouter = createSyncRouter({
+      dbPath: path.join(tempDir, 'sync.db'),
+      cleanupIntervalMs: 0,
+      now: () => fakeNow,
+    });
+    const server = http.createServer((req, res) => {
+      if ((req.url || '').startsWith('/api/sync')) {
+        req.url = (req.url || '').slice('/api/sync'.length) || '/';
+        return syncRouter(req, res, () => {
+          res.statusCode = 404;
+          res.end('{}');
+        });
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${addr.port}/api/sync`;
+
+    const makeTrackedStorage = (initial: Record<string, string>) => {
+      const base = createMemoryStorage(initial);
+      const writtenKeys: string[] = [];
+      let batchCalls = 0;
+      return {
+        ...base,
+        writtenKeys,
+        getBatchCalls: () => batchCalls,
+        resetMetrics: () => {
+          writtenKeys.length = 0;
+          batchCalls = 0;
+        },
+        async setBatch(entries: Record<string, string>, deleteKeys: string[] = []) {
+          batchCalls++;
+          writtenKeys.push(...Object.keys(entries));
+          await base.setBatch(entries, deleteKeys);
+        },
+      };
+    };
+
+    try {
+      const initialHistoryKeys = [
+        'historyItem:ShowA:false:false:false',
+        'historyItem:ShowB:false:false:false',
+        'historyItem:ShowC:false:false:false',
+      ];
+      const baseData: Record<string, string> = {
+        historyKeyCollectionsOrder: JSON.stringify(initialHistoryKeys),
+        watchLater: '[]',
+        searchHistory: '[]',
+      };
+      for (const [idx, key] of initialHistoryKeys.entries()) {
+        const title = key.split(':')[1];
+        baseData[key] = JSON.stringify({
+          title,
+          episode: 'Episode 1',
+          link: `https://example.com/${title}-1`,
+          thumbnailUrl: 'https://img.example/t.jpg',
+          date: fakeNow - idx * 1000,
+          lastDuration: 60,
+        });
+      }
+
+      const storeA = makeTrackedStorage(baseData);
+      const storeB = makeTrackedStorage({
+        historyKeyCollectionsOrder: '[]',
+        watchLater: '[]',
+        searchHistory: '[]',
+      });
+
+      const deviceA = new SyncServiceImpl();
+      deviceA.configureForTest({ baseUrl, storage: storeA });
+      const deviceB = new SyncServiceImpl();
+      deviceB.configureForTest({ baseUrl, storage: storeB });
+
+      const session = await deviceA.createPairingSession();
+      await deviceB.previewPairingJoin(session.formattedCode);
+
+      // No-op upToDate check must perform 0 setBatch calls.
+      storeB.resetMetrics();
+      const upToDateRes = await deviceB.syncNow();
+      expect(upToDateRes.ok).toBe(true);
+      expect(upToDateRes.upToDate).toBe(true);
+      expect(storeB.getBatchCalls()).toBe(0);
+
+      // Update only ShowB on device A and push; device B must write only ShowB (not ShowA or ShowC).
+      fakeNow += 60_000;
+      storeA.data.set(
+        'historyItem:ShowB:false:false:false',
+        JSON.stringify({
+          title: 'ShowB',
+          episode: 'Episode 2',
+          link: 'https://example.com/ShowB-2',
+          thumbnailUrl: 'https://img.example/t.jpg',
+          date: fakeNow,
+          lastDuration: 120,
+        }),
+      );
+      deviceA.recordHistoryMutation('ShowB|false|false|false', false);
+      const pushRes = await deviceA.syncNow();
+      expect(pushRes.ok).toBe(true);
+
+      storeB.resetMetrics();
+      const pullRes = await deviceB.syncNow();
+      expect(pullRes.ok).toBe(true);
+      const writtenHistory = storeB.writtenKeys.filter(k => k.startsWith('historyItem:'));
+      expect(writtenHistory).toEqual(['historyItem:ShowB:false:false:false']);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      await syncRouter.close();
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });
