@@ -1,3 +1,6 @@
+# v2.2.0-LTS_JS-22 (25-Desember-2026)
+## Diperbaiki
+- [Komiki] Cover komik error
 # v2.2.0-LTS_JS-21 (25-Desember-2026)
 ## Ditambahkan
 - **Sinkronisasi Perangkat (Cross-Device Sync)**: Sinkronisasi data antar perangkat (Android & Windows) dengan enkripsi end-to-end melalui kode pairing, dilengkapi halaman pengaturan **Sinkronisasi Perangkat**, tombol status & sinkronisasi cepat di tab **Saya**, pilihan cakupan data (riwayat tonton & baca, tonton nanti, riwayat pencarian, dan pengaturan umum), opsi penyelesaian konflik data awal, serta sinkronisasi otomatis saat membuka/menutup aplikasi dan setelah perubahan data.
