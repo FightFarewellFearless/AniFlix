@@ -8,6 +8,7 @@ import deviceUserAgent from '@utils/deviceUserAgent';
 
 export const __ALIAS = 'komiku';
 export const DOMAIN = __ALIAS + '.org';
+export const THUMBNAIL_DOMAIN = `thumbnail.${__ALIAS}.to`;
 const BASE_URL = `https://${DOMAIN}`;
 const API_URL = `https://api.${DOMAIN}`;
 

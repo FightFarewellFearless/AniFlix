@@ -2,7 +2,11 @@ import { __ALIAS as aliasAnime, BASE as animeBase } from './scrapers/animeSeries
 import { __ALIAS as aliasComics1, DOMAIN as comics1Domain } from './scrapers/comics1';
 import { __ALIAS as aliasComics2, DOMAIN as comics2Domain } from './scrapers/comics2';
 import { __ALIAS as filmAlias, FILM_DOMAIN as filmDomain } from './scrapers/film';
-import { __ALIAS as aliasKomiku, DOMAIN as komikuDomain } from './scrapers/komiku';
+import {
+  __ALIAS as aliasKomiku,
+  DOMAIN as komikuDomain,
+  THUMBNAIL_DOMAIN as komikuThumbnailDomain,
+} from './scrapers/komiku';
 import {
   __ALIAS as animeMovieAlias,
   ANIME_MOVIE_BASE_DOMAIN as animeMovieDomain,
@@ -39,7 +43,7 @@ export function generateUrlWithLatestDomain(url: string): string {
       matchedAlias = aliasNovel;
       break;
     case 'komiku':
-      newDomain = komikuDomain;
+      newDomain = urlObj.hostname.startsWith('thumbnail.') ? komikuThumbnailDomain : komikuDomain;
       matchedAlias = aliasKomiku;
       break;
     case 'comics1':
