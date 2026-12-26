@@ -10,6 +10,7 @@ export async function setFilmStreamHistory(
   data: FilmDetail_Stream,
   historyData?: { resolution: string | undefined; lastDuration: number },
 ) {
+  setHistory(data, link, false, historyData, true);
   const title = data.title.trim();
   const watchLater: watchLaterJSON[] = JSON.parse((await DatabaseManager.get('watchLater'))!);
   const watchLaterIndex = watchLater.findIndex(
@@ -19,5 +20,4 @@ export async function setFilmStreamHistory(
     controlWatchLater('delete', watchLaterIndex);
     ToastAndroid.show(`${title} dihapus dari daftar tonton nanti`, ToastAndroid.SHORT);
   }
-  setHistory(data, link, false, historyData, true);
 }

@@ -155,11 +155,7 @@ function Video_Film(props: Props) {
 
   const currentLink = useRef(props.route.params.link);
   const firstTimeLoad = useRef(true);
-  useEffect(() => {
-    return () => {
-      SyncService.onPlaybackExit().catch(() => {});
-    };
-  }, []);
+  const lastSaveProgressRef = useRef<Promise<void>>(Promise.resolve());
   const videoRef = useRef<VideoView>(null);
   const playerRef = useRef<PlayerRef>(null);
 
@@ -173,7 +169,7 @@ function Video_Film(props: Props) {
       resolution: historyData.current?.resolution,
       lastDuration: currentTimeRef.current,
     };
-    setHistory(
+    const savePromise = setHistory(
       currentData.current,
       currentLink.current,
       true,
@@ -181,7 +177,8 @@ function Video_Film(props: Props) {
         lastDuration: currentTimeRef.current,
       },
       true,
-    );
+    ).catch(() => {});
+    lastSaveProgressRef.current = savePromise;
   }, []);
   const updateHistory = useCallback(
     (currentTime: number) => {
@@ -236,11 +233,25 @@ function Video_Film(props: Props) {
 
   useFocusEffect(
     useCallback(() => {
+      const appStateSub = AppState.addEventListener('change', state => {
+        if (state === 'background') {
+          saveProgressToHistory();
+        }
+      });
       return () => {
+        appStateSub.remove();
         saveProgressToHistory();
       };
     }, [saveProgressToHistory]),
   );
+
+  useEffect(() => {
+    return () => {
+      lastSaveProgressRef.current.finally(() => {
+        SyncService.onPlaybackExit().catch(() => {});
+      });
+    };
+  }, []);
 
   // set header title
   useLayoutEffect(() => {

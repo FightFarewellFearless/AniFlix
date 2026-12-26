@@ -11,6 +11,17 @@ jest.mock('@utils/DatabaseManager', () => ({
     getRaw: jest.fn(async () => null),
     getAllKeys: jest.fn(async () => []),
     setBatch: jest.fn(async () => undefined),
+    flush: jest.fn(async () => undefined),
+    mutate: jest.fn(async (fn: any) =>
+      fn({
+        get: async () => null,
+        getRaw: async () => null,
+        getAllKeys: async () => [],
+        set: async () => undefined,
+        delete: async () => undefined,
+        setBatch: async () => undefined,
+      }),
+    ),
   },
 }));
 
@@ -32,10 +43,15 @@ import {
   mergeSyncPayloads,
   SyncPayloadV1,
   validateSyncPayload,
+  validateSyncPayloadWithRepair,
 } from '../src/utils/sync/syncMerge';
-import { SyncServiceImpl, SyncStorageAdapter } from '../src/utils/sync/syncService';
+import {
+  SYNC_CONFIG_KEY,
+  SYNC_META_KEY,
+  SyncServiceImpl,
+  SyncStorageAdapter,
+} from '../src/utils/sync/syncService';
 
-// eslint-disable-next-line @typescript-eslint/no-var-requires
 const { createSyncRouter } = require('../server/syncModule');
 
 function createMemoryStorage(initial: Record<string, string> = {}): SyncStorageAdapter & {
@@ -60,8 +76,7 @@ function createMemoryStorage(initial: Record<string, string> = {}): SyncStorageA
 describe('RN sync crypto and golden cross-platform vector', () => {
   test('matches Node.js crypto golden vector byte-for-byte', () => {
     const code = 'K7M9P4X2';
-    const expectedPairingId =
-      'cdae988910d30eba730f476bd6fb814f689556e70153bd35d413544b4aa2f19d';
+    const expectedPairingId = 'cdae988910d30eba730f476bd6fb814f689556e70153bd35d413544b4aa2f19d';
     const expectedWrapMasterHex =
       '6786cc2849a1620e556148e61cae77f74fbc5854a2de16e7e517d688979c25b1';
     const iv = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
@@ -80,7 +95,10 @@ describe('RN sync crypto and golden cross-platform vector', () => {
     const decrypted = decryptEnvelope(expectedEnvelope, derived.wrapMasterHex, expectedPairingId);
     expect(decrypted).toBe(plaintext);
 
-    const tampered = expectedEnvelope.replace('AAECAwQFBgcICQoLDA0ODw==', 'AAECAwQFBgcICQoLDA0OEw==');
+    const tampered = expectedEnvelope.replace(
+      'AAECAwQFBgcICQoLDA0ODw==',
+      'AAECAwQFBgcICQoLDA0OEw==',
+    );
     expect(() => decryptEnvelope(tampered, derived.wrapMasterHex, expectedPairingId)).toThrow();
     expect(() => decryptEnvelope(expectedEnvelope, derived.wrapMasterHex, 'wrong-aad')).toThrow();
   });
@@ -151,8 +169,14 @@ describe('RN sync merge rules', () => {
       },
     };
 
-    local.sections.searchHistory.items['local only'] = { query: 'local only', updatedAt: 1_900_000 };
-    remote.sections.searchHistory.items['remote keep'] = { query: 'remote keep', updatedAt: 1_800_000 };
+    local.sections.searchHistory.items['local only'] = {
+      query: 'local only',
+      updatedAt: 1_900_000,
+    };
+    remote.sections.searchHistory.items['remote keep'] = {
+      query: 'remote keep',
+      updatedAt: 1_800_000,
+    };
 
     const merged = mergeSyncPayloads(
       local,
@@ -416,5 +440,350 @@ describe('RN SyncService end-to-end against live syncModule server', () => {
       await syncRouter.close();
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+
+  test('recovers poisoned remote room with missing history date and heals both local and server', async () => {
+    let fakeNow = 1_770_000_000_000;
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aniflix-rn-sync-heal-'));
+    const syncRouter = createSyncRouter({
+      dbPath: path.join(tempDir, 'sync.db'),
+      cleanupIntervalMs: 0,
+      now: () => fakeNow,
+    });
+    const server = http.createServer((req, res) => {
+      if ((req.url || '').startsWith('/api/sync')) {
+        req.url = (req.url || '').slice('/api/sync'.length) || '/';
+        return syncRouter(req, res, () => {
+          res.statusCode = 404;
+          res.end('{}');
+        });
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${addr.port}/api/sync`;
+
+    try {
+      const creds = generateRoomCredentials();
+      const poisonedPayload = {
+        schemaVersion: 1,
+        savedAt: fakeNow,
+        sections: {
+          history: {
+            clearedAllAt: 0,
+            items: {
+              'Frieren|false|false|false': {
+                updatedAt: fakeNow - 5_000,
+                item: {
+                  title: 'Frieren',
+                  episode: 'Episode 12',
+                  link: 'https://example.com/frieren-12',
+                  thumbnailUrl: 'https://img.example/f.jpg',
+                  lastDuration: 320,
+                  // date intentionally omitted (simulating legacy bug corruption)
+                },
+              },
+            },
+            tombstones: {},
+          },
+          watchLater: { clearedAllAt: 0, items: {}, tombstones: {} },
+          searchHistory: { clearedAllAt: 0, items: {}, tombstones: {} },
+          settings: { values: {} },
+        },
+      };
+
+      // Strict validator must reject missing date so corrupted payloads can never be uploaded.
+      expect(() => validateSyncPayload(poisonedPayload)).toThrow('Item riwayat sync tidak valid');
+      // Salvage validator must recover date from entry.updatedAt and flag repaired=true.
+      const repairedCheck = validateSyncPayloadWithRepair(poisonedPayload);
+      expect(repairedCheck.repaired).toBe(true);
+      expect(
+        repairedCheck.payload.sections.history.items['Frieren|false|false|false'].item.date,
+      ).toBe(fakeNow - 5_000);
+
+      // Seed the server directly with the poisoned ciphertext (as if uploaded by old version).
+      const poisonedCiphertext = encryptEnvelope(
+        JSON.stringify(poisonedPayload),
+        creds.masterKey,
+        creds.roomId,
+      );
+      const crypto = require('node:crypto');
+      const poisonedSha = crypto
+        .createHash('sha256')
+        .update(poisonedCiphertext, 'utf8')
+        .digest('hex');
+      const putRes = await fetch(`${baseUrl}/rooms/${creds.roomId}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Sync-Token': creds.writeToken,
+        },
+        body: JSON.stringify({
+          baseRevision: 0,
+          ciphertext: poisonedCiphertext,
+          payloadSha256: poisonedSha,
+          allowCreate: true,
+        }),
+      });
+      expect(putRes.status).toBe(201);
+
+      // Device A already reopened Frieren locally (so local has a fresh date, dirty=true) and syncs.
+      const storeA = createMemoryStorage({
+        historyKeyCollectionsOrder: JSON.stringify(['historyItem:Frieren:false:false:false']),
+        'historyItem:Frieren:false:false:false': JSON.stringify({
+          title: 'Frieren',
+          episode: 'Episode 12',
+          link: 'https://example.com/frieren-12',
+          thumbnailUrl: 'https://img.example/f.jpg',
+          date: fakeNow + 1_000,
+          lastDuration: 320,
+        }),
+        watchLater: '[]',
+        searchHistory: '[]',
+        [SYNC_CONFIG_KEY]: JSON.stringify({
+          roomId: creds.roomId,
+          writeToken: creds.writeToken,
+          masterKey: creds.masterKey,
+          lastRevision: 1,
+          lastSyncAt: fakeNow,
+          autoSync: true,
+          scopes: { ...DEFAULT_SYNC_SCOPES },
+          dirty: true,
+          clockOffsetMs: 0,
+        }),
+        [SYNC_META_KEY]: JSON.stringify({
+          historyUpdatedAt: { 'Frieren|false|false|false': fakeNow + 1_000 },
+          historyTombstones: {},
+          historyClearedAllAt: 0,
+          watchLaterUpdatedAt: {},
+          watchLaterTombstones: {},
+          watchLaterClearedAllAt: 0,
+          searchUpdatedAt: {},
+          searchTombstones: {},
+          searchClearedAllAt: 0,
+          settingsUpdatedAt: {},
+        }),
+      });
+
+      const deviceA = new SyncServiceImpl();
+      deviceA.configureForTest({ baseUrl, storage: storeA });
+      const syncRes = await deviceA.syncNow();
+      expect(syncRes.ok).toBe(true);
+
+      // Verify the server room is now healed and passes strict validation for all other clients.
+      const getHealed = await fetch(`${baseUrl}/rooms/${creds.roomId}`, {
+        headers: { 'X-Sync-Token': creds.writeToken },
+      });
+      const healedBody = (await getHealed.json()) as { ciphertext: string; revision: number };
+      expect(healedBody.revision).toBe(2);
+      const healedPlain = JSON.parse(
+        decryptEnvelope(healedBody.ciphertext, creds.masterKey, creds.roomId),
+      );
+      expect(() => validateSyncPayload(healedPlain)).not.toThrow();
+      expect(healedPlain.sections.history.items['Frieren|false|false|false'].item.date).toBe(
+        fakeNow + 1_000,
+      );
+
+      // Also verify local corrupted item (missing date) is self-healed before upload.
+      const storeB = createMemoryStorage({
+        historyKeyCollectionsOrder: JSON.stringify(['historyItem:LocalBroken:false:false:false']),
+        'historyItem:LocalBroken:false:false:false': JSON.stringify({
+          title: 'LocalBroken',
+          episode: 'Episode 3',
+          link: 'https://example.com/lb-3',
+          thumbnailUrl: 'https://img.example/lb.jpg',
+          lastDuration: 95,
+        }),
+        watchLater: '[]',
+        searchHistory: '[]',
+      });
+      const deviceB = new SyncServiceImpl();
+      deviceB.configureForTest({ baseUrl, storage: storeB });
+      const localPayloadB = await deviceB.buildLocalPayload();
+      expect(() => validateSyncPayload(localPayloadB)).not.toThrow();
+      const healedLocalRow = JSON.parse(
+        storeB.data.get('historyItem:LocalBroken:false:false:false') || '{}',
+      );
+      expect(typeof healedLocalRow.date).toBe('number');
+      expect(healedLocalRow.date).toBeGreaterThan(0);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      await syncRouter.close();
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test('does not delete or lose concurrent history mutations arriving while sync network request is in flight', async () => {
+    let fakeNow = 1_780_000_000_000;
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aniflix-rn-sync-race-'));
+    const syncRouter = createSyncRouter({
+      dbPath: path.join(tempDir, 'sync.db'),
+      cleanupIntervalMs: 0,
+      now: () => fakeNow,
+    });
+
+    const putGate: { release: (() => void) | null } = { release: null };
+    let putIntercepted = false;
+    let onPutStarted: (() => void) | null = null;
+    const putStartedPromise = new Promise<void>(resolve => {
+      onPutStarted = resolve;
+    });
+
+    const server = http.createServer((req, res) => {
+      if ((req.url || '').startsWith('/api/sync')) {
+        const shouldDelayPut =
+          req.method === 'PUT' && !putIntercepted && (req.url || '').includes('/rooms/');
+        const forward = () => {
+          req.url = (req.url || '').slice('/api/sync'.length) || '/';
+          return syncRouter(req, res, () => {
+            res.statusCode = 404;
+            res.end('{}');
+          });
+        };
+        if (shouldDelayPut) {
+          putIntercepted = true;
+          onPutStarted?.();
+          new Promise<void>(resolve => {
+            putGate.release = resolve;
+          }).then(forward);
+          return;
+        }
+        return forward();
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${addr.port}/api/sync`;
+
+    try {
+      const storeA = createMemoryStorage({
+        historyKeyCollectionsOrder: JSON.stringify(['historyItem:ExistingShow:false:false:false']),
+        'historyItem:ExistingShow:false:false:false': JSON.stringify({
+          title: 'ExistingShow',
+          episode: 'Episode 1',
+          link: 'https://example.com/existing-1',
+          thumbnailUrl: 'https://img.example/e.jpg',
+          date: fakeNow - 10_000,
+        }),
+        watchLater: '[]',
+        searchHistory: '[]',
+      });
+      const storeB = createMemoryStorage({
+        historyKeyCollectionsOrder: '[]',
+        watchLater: '[]',
+        searchHistory: '[]',
+      });
+
+      const deviceA = new SyncServiceImpl();
+      deviceA.configureForTest({ baseUrl, storage: storeA });
+      const deviceB = new SyncServiceImpl();
+      deviceB.configureForTest({ baseUrl, storage: storeB });
+
+      // Initial pairing completes cleanly before enabling delayed PUT.
+      putIntercepted = true;
+      const session = await deviceA.createPairingSession();
+      await deviceB.previewPairingJoin(session.formattedCode);
+
+      // Now trigger a dirty sync on deviceA whose PUT is paused in-flight.
+      putIntercepted = false;
+      fakeNow += 5_000;
+      deviceA.recordHistoryMutation('ExistingShow|false|false|false', false);
+      const syncPromise = deviceA.syncNow();
+      await putStartedPromise;
+
+      // While PUT is in flight, user starts streaming a brand-new anime on deviceA.
+      fakeNow += 2_000;
+      storeA.data.set(
+        'historyItem:ConcurrentAnime:false:false:false',
+        JSON.stringify({
+          title: 'ConcurrentAnime',
+          episode: 'Episode 1',
+          link: 'https://example.com/concurrent-1',
+          thumbnailUrl: 'https://img.example/c.jpg',
+          date: fakeNow,
+        }),
+      );
+      storeA.data.set(
+        'historyKeyCollectionsOrder',
+        JSON.stringify([
+          'historyItem:ConcurrentAnime:false:false:false',
+          'historyItem:ExistingShow:false:false:false',
+        ]),
+      );
+      deviceA.recordHistoryMutation('ConcurrentAnime|false|false|false', false);
+
+      // Let the in-flight PUT finish and apply to local storage.
+      putGate.release?.();
+      const firstSync = await syncPromise;
+      expect(firstSync.ok).toBe(true);
+
+      // ConcurrentAnime MUST NOT have been deleted by applyPayloadToLocal, and dirty MUST stay true.
+      expect(storeA.data.get('historyItem:ConcurrentAnime:false:false:false')).toContain(
+        'ConcurrentAnime',
+      );
+      expect(JSON.parse(storeA.data.get('historyKeyCollectionsOrder') || '[]')).toContain(
+        'historyItem:ConcurrentAnime:false:false:false',
+      );
+      expect(deviceA.getSnapshot().dirty).toBe(true);
+
+      // Follow-up sync pushes ConcurrentAnime cleanly to Device B.
+      const secondSync = await deviceA.syncNow();
+      expect(secondSync.ok).toBe(true);
+      const pullB = await deviceB.syncNow();
+      expect(pullB.ok).toBe(true);
+      expect(storeB.data.get('historyItem:ConcurrentAnime:false:false:false')).toContain(
+        'ConcurrentAnime',
+      );
+    } finally {
+      putGate.release?.();
+      server.closeAllConnections?.();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      await syncRouter.close();
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test('preserves history mutation timestamps recorded before SyncService.init() finishes', async () => {
+    const creds = generateRoomCredentials();
+    const store = createMemoryStorage({
+      [SYNC_CONFIG_KEY]: JSON.stringify({
+        roomId: creds.roomId,
+        writeToken: creds.writeToken,
+        masterKey: creds.masterKey,
+        lastRevision: 1,
+        lastSyncAt: 1_700_000_000_000,
+        autoSync: false,
+        scopes: { ...DEFAULT_SYNC_SCOPES },
+        dirty: false,
+        clockOffsetMs: 0,
+      }),
+      [SYNC_META_KEY]: JSON.stringify({
+        historyUpdatedAt: { 'OldAnime|false|false|false': 1_700_000_000_000 },
+        historyTombstones: {},
+        historyClearedAllAt: 0,
+        watchLaterUpdatedAt: {},
+        watchLaterTombstones: {},
+        watchLaterClearedAllAt: 0,
+        searchUpdatedAt: {},
+        searchTombstones: {},
+        searchClearedAllAt: 0,
+        settingsUpdatedAt: {},
+      }),
+    });
+
+    const svc = new SyncServiceImpl();
+    svc.configureForTest({ baseUrl: 'http://127.0.0.1:1/api/sync', storage: store });
+    svc.recordHistoryMutation('EarlyAnime|false|false|false', false);
+    await svc.init();
+
+    expect(svc.getSnapshot().dirty).toBe(true);
+    const persistedMeta = JSON.parse(store.data.get(SYNC_META_KEY) || '{}');
+    expect(persistedMeta.historyUpdatedAt['OldAnime|false|false|false']).toBe(1_700_000_000_000);
+    expect(persistedMeta.historyUpdatedAt['EarlyAnime|false|false|false']).toBeGreaterThan(0);
   });
 });

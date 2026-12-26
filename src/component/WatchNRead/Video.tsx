@@ -14,6 +14,7 @@ import React, {
   useState,
 } from 'react';
 import {
+  AppState,
   Platform,
   Pressable,
   ScrollView,
@@ -89,11 +90,7 @@ function Video(props: Props) {
   const downloadSource = useRef<string[]>([]);
   const currentLink = useRef(props.route.params.link);
   const firstTimeLoad = useRef(true);
-  useEffect(() => {
-    return () => {
-      SyncService.onPlaybackExit().catch(() => {});
-    };
-  }, []);
+  const lastSaveProgressRef = useRef<Promise<void>>(Promise.resolve());
   const videoRef = useRef<VideoView>(null);
   const playerRef = useRef<PlayerRef>(null);
   const webviewRef = useRef<WebView>(null);
@@ -150,7 +147,7 @@ function Video(props: Props) {
       resolution: historyData.current?.resolution,
       lastDuration: currentTimeRef.current,
     };
-    setHistory(
+    const savePromise = setHistory(
       currentData.current,
       currentLink.current,
       true,
@@ -158,7 +155,8 @@ function Video(props: Props) {
         lastDuration: currentTimeRef.current,
       },
       props.route.params.isMovie,
-    );
+    ).catch(() => {});
+    lastSaveProgressRef.current = savePromise;
   }, [props.route.params.isMovie]);
   const updateHistory = useCallback(
     (currentTime: number) => {
@@ -209,11 +207,25 @@ function Video(props: Props) {
   );
   useFocusEffect(
     useCallback(() => {
+      const appStateSub = AppState.addEventListener('change', state => {
+        if (state === 'background') {
+          saveProgressToHistory();
+        }
+      });
       return () => {
+        appStateSub.remove();
         saveProgressToHistory();
       };
     }, [saveProgressToHistory]),
   );
+
+  useEffect(() => {
+    return () => {
+      lastSaveProgressRef.current.finally(() => {
+        SyncService.onPlaybackExit().catch(() => {});
+      });
+    };
+  }, []);
 
   // set header title
   useLayoutEffect(() => {

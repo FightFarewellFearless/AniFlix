@@ -133,6 +133,14 @@ function FromUrl(props: Props) {
                 props.navigation.goBack();
                 return;
               }
+              // History (enqueued before navigating so initial write commits ahead of progress updates)
+              setHistory(
+                result,
+                link,
+                false,
+                props.route.params.historyData,
+                props.route.params.type === 'movie',
+              );
               props.navigation.dispatch(
                 StackActions.replace('Video', {
                   data: result,
@@ -140,14 +148,6 @@ function FromUrl(props: Props) {
                   historyData: props.route.params.historyData,
                   isMovie: true,
                 }),
-              );
-              // History
-              setHistory(
-                result,
-                link,
-                false,
-                props.route.params.historyData,
-                props.route.params.type === 'movie',
               );
 
               const episodeIndex = result.title.toLowerCase().indexOf(' episode');
@@ -196,6 +196,8 @@ function FromUrl(props: Props) {
                 );
               } else if (result.type === 'animeStreaming') {
                 if (abort.signal.aborted || props.navigation.getState().routes.length === 1) return;
+                // History (enqueued before navigating so initial write commits ahead of progress updates)
+                setHistory(result, link, false, props.route.params.historyData);
                 props.navigation.dispatch(
                   StackActions.replace('Video', {
                     data: result,
@@ -203,9 +205,6 @@ function FromUrl(props: Props) {
                     historyData: props.route.params.historyData,
                   }),
                 );
-
-                // History
-                setHistory(result, link, false, props.route.params.historyData);
 
                 const episodeIndex = result.title.toLowerCase().indexOf(' episode');
                 const title =
@@ -261,6 +260,7 @@ function FromUrl(props: Props) {
           getNovelReading(link, abort.signal)
             .then(async result => {
               if (abort.signal.aborted || props.navigation.getState().routes.length === 1) return;
+              setHistory(result, link, false, props.route.params.historyData, false, false, true);
               props.navigation.dispatch(
                 StackActions.replace('NovelReading', {
                   data: result,
@@ -268,7 +268,6 @@ function FromUrl(props: Props) {
                   link: link,
                 }),
               );
-              setHistory(result, link, false, props.route.params.historyData, false, false, true);
 
               const title = result.title;
               const watchLater: watchLaterJSON[] = JSON.parse(
@@ -308,6 +307,11 @@ function FromUrl(props: Props) {
               (props.route.params.historyData ||
                 props.navigation.getState().routes.find(z => z.name === 'FilmDetail'))
             ) {
+              const filmHistoryPromise = setFilmStreamHistory(
+                link,
+                data,
+                props.route.params.historyData,
+              );
               props.navigation.dispatch(
                 StackActions.replace('Video_Film', {
                   data,
@@ -315,7 +319,7 @@ function FromUrl(props: Props) {
                   historyData: props.route.params.historyData,
                 }),
               );
-              await setFilmStreamHistory(link, data, props.route.params.historyData);
+              await filmHistoryPromise;
             } else {
               props.navigation.dispatch(
                 StackActions.replace('FilmDetail', {
@@ -364,6 +368,7 @@ function FromUrl(props: Props) {
             : getKomikuReading)(link, abort.signal)
             .then(async result => {
               if (abort.signal.aborted || props.navigation.getState().routes.length === 1) return;
+              setHistory(result, link, false, props.route.params.historyData, false, true);
               props.navigation.dispatch(
                 StackActions.replace('ComicsReading', {
                   data: result,
@@ -371,7 +376,6 @@ function FromUrl(props: Props) {
                   link: link,
                 }),
               );
-              setHistory(result, link, false, props.route.params.historyData, false, true);
               const chapterIndex = result.title.toLowerCase().indexOf(' chapter');
               const title = chapterIndex >= 0 ? result.title.slice(0, chapterIndex) : result.title;
               const watchLater: watchLaterJSON[] = JSON.parse(

@@ -235,52 +235,278 @@ function isValidNumber(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0;
 }
 
-function validateHistoryItem(raw: unknown): HistoryJSON | null {
+function validateHistoryItem(
+  raw: unknown,
+  options: { salvage?: boolean; fallbackDate?: number } = {},
+): { item: HistoryJSON; repaired: boolean } | null {
   if (!isPlainObject(raw)) return null;
   if (typeof raw.title !== 'string' || !raw.title.trim()) return null;
   if (typeof raw.link !== 'string') return null;
-  if (typeof raw.thumbnailUrl !== 'string') return null;
-  if (!isValidNumber(raw.date)) return null;
-  if (raw.episode !== null && raw.episode !== undefined && typeof raw.episode !== 'string') return null;
-  if (raw.resolution !== undefined && typeof raw.resolution !== 'string') return null;
-  if (raw.lastDuration !== undefined && (typeof raw.lastDuration !== 'number' || !Number.isFinite(raw.lastDuration))) {
+
+  let repaired = false;
+
+  let thumbnailUrl: string;
+  if (typeof raw.thumbnailUrl === 'string') {
+    thumbnailUrl = raw.thumbnailUrl;
+  } else if (options.salvage && (raw.thumbnailUrl === undefined || raw.thumbnailUrl === null)) {
+    thumbnailUrl = '';
+    repaired = true;
+  } else {
     return null;
   }
-  return normalizeHistoryFlags({
-    title: raw.title,
-    episode: (raw.episode as string | null | undefined) ?? null,
-    link: raw.link,
-    thumbnailUrl: raw.thumbnailUrl,
-    date: Math.trunc(raw.date),
-    ...(raw.resolution !== undefined ? { resolution: raw.resolution } : {}),
-    ...(raw.lastDuration !== undefined ? { lastDuration: raw.lastDuration } : {}),
-    isMovie: raw.isMovie === true,
-    isComics: raw.isComics === true,
-    isNovel: raw.isNovel === true,
-  });
+
+  let date: number;
+  if (isValidNumber(raw.date)) {
+    date = Math.trunc(raw.date);
+  } else if (
+    options.salvage &&
+    (raw.date === undefined || raw.date === null) &&
+    isValidNumber(options.fallbackDate)
+  ) {
+    date = Math.trunc(options.fallbackDate);
+    repaired = true;
+  } else {
+    return null;
+  }
+
+  if (raw.episode !== null && raw.episode !== undefined && typeof raw.episode !== 'string') {
+    return null;
+  }
+
+  let resolution: string | undefined;
+  if (typeof raw.resolution === 'string') {
+    resolution = raw.resolution;
+  } else if (raw.resolution === undefined) {
+    resolution = undefined;
+  } else if (options.salvage && raw.resolution === null) {
+    resolution = undefined;
+    repaired = true;
+  } else {
+    return null;
+  }
+
+  let lastDuration: number | undefined;
+  if (typeof raw.lastDuration === 'number' && Number.isFinite(raw.lastDuration)) {
+    lastDuration = raw.lastDuration;
+  } else if (raw.lastDuration === undefined) {
+    lastDuration = undefined;
+  } else if (options.salvage && raw.lastDuration === null) {
+    lastDuration = undefined;
+    repaired = true;
+  } else {
+    return null;
+  }
+
+  return {
+    repaired,
+    item: normalizeHistoryFlags({
+      title: raw.title,
+      episode: (raw.episode as string | null | undefined) ?? null,
+      link: raw.link,
+      thumbnailUrl,
+      date,
+      ...(resolution !== undefined ? { resolution } : {}),
+      ...(lastDuration !== undefined ? { lastDuration } : {}),
+      isMovie: raw.isMovie === true,
+      isComics: raw.isComics === true,
+      isNovel: raw.isNovel === true,
+    }),
+  };
 }
 
-function validateWatchLaterItem(raw: unknown): watchLaterJSON | null {
+function validateWatchLaterItem(
+  raw: unknown,
+  options: { salvage?: boolean; fallbackDate?: number } = {},
+): { item: watchLaterJSON; repaired: boolean } | null {
   if (!isPlainObject(raw)) return null;
   if (typeof raw.title !== 'string' || !raw.title.trim()) return null;
   if (typeof raw.link !== 'string') return null;
-  if (typeof raw.rating !== 'string') return null;
-  if (typeof raw.releaseYear !== 'string') return null;
-  if (typeof raw.thumbnailUrl !== 'string') return null;
-  if (!isValidNumber(raw.date)) return null;
-  if (!Array.isArray(raw.genre)) return null;
-  return normalizeWatchLaterFlags({
-    title: raw.title,
-    link: raw.link,
-    rating: raw.rating,
-    releaseYear: raw.releaseYear,
-    thumbnailUrl: raw.thumbnailUrl,
-    date: Math.trunc(raw.date),
-    genre: raw.genre.map(g => String(g)),
-    isMovie: raw.isMovie === true,
-    isComics: raw.isComics === true,
-    isNovel: raw.isNovel === true,
-  });
+
+  let repaired = false;
+
+  const readStringField = (value: unknown): string | null => {
+    if (typeof value === 'string') return value;
+    if (options.salvage && (value === undefined || value === null)) {
+      repaired = true;
+      return '';
+    }
+    return null;
+  };
+
+  const rating = readStringField(raw.rating);
+  const releaseYear = readStringField(raw.releaseYear);
+  const thumbnailUrl = readStringField(raw.thumbnailUrl);
+  if (rating === null || releaseYear === null || thumbnailUrl === null) return null;
+
+  let date: number;
+  if (isValidNumber(raw.date)) {
+    date = Math.trunc(raw.date);
+  } else if (
+    options.salvage &&
+    (raw.date === undefined || raw.date === null) &&
+    isValidNumber(options.fallbackDate)
+  ) {
+    date = Math.trunc(options.fallbackDate);
+    repaired = true;
+  } else {
+    return null;
+  }
+
+  let genre: string[];
+  if (Array.isArray(raw.genre)) {
+    genre = raw.genre.map(g => String(g));
+  } else if (options.salvage && (raw.genre === undefined || raw.genre === null)) {
+    genre = [];
+    repaired = true;
+  } else {
+    return null;
+  }
+
+  return {
+    repaired,
+    item: normalizeWatchLaterFlags({
+      title: raw.title,
+      link: raw.link,
+      rating,
+      releaseYear,
+      thumbnailUrl,
+      date,
+      genre,
+      isMovie: raw.isMovie === true,
+      isComics: raw.isComics === true,
+      isNovel: raw.isNovel === true,
+    }),
+  };
+}
+
+export function sanitizeLocalHistoryItem(
+  raw: unknown,
+  fallbackDate: number,
+): { item: HistoryJSON; repaired: boolean } | null {
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.title !== 'string' || !raw.title.trim()) return null;
+  if (typeof raw.link !== 'string') return null;
+
+  const safeFallback =
+    isValidNumber(fallbackDate) && fallbackDate > 0 ? Math.trunc(fallbackDate) : Date.now();
+  let repaired = false;
+
+  let thumbnailUrl: string;
+  if (typeof raw.thumbnailUrl === 'string') {
+    thumbnailUrl = raw.thumbnailUrl;
+  } else {
+    thumbnailUrl = '';
+    repaired = true;
+  }
+
+  let date: number;
+  if (isValidNumber(raw.date) && raw.date > 0) {
+    date = Math.trunc(raw.date);
+  } else {
+    date = safeFallback;
+    repaired = true;
+  }
+
+  let episode: string | null;
+  if (typeof raw.episode === 'string') {
+    episode = raw.episode;
+  } else if (raw.episode === null || raw.episode === undefined) {
+    episode = null;
+  } else {
+    episode = null;
+    repaired = true;
+  }
+
+  let resolution: string | undefined;
+  if (typeof raw.resolution === 'string') {
+    resolution = raw.resolution;
+  } else if (raw.resolution !== undefined) {
+    resolution = undefined;
+    repaired = true;
+  }
+
+  let lastDuration: number | undefined;
+  if (
+    typeof raw.lastDuration === 'number' &&
+    Number.isFinite(raw.lastDuration) &&
+    raw.lastDuration >= 0
+  ) {
+    lastDuration = raw.lastDuration;
+  } else if (raw.lastDuration !== undefined) {
+    lastDuration = undefined;
+    repaired = true;
+  }
+
+  return {
+    repaired,
+    item: normalizeHistoryFlags({
+      title: raw.title,
+      episode,
+      link: raw.link,
+      thumbnailUrl,
+      date,
+      ...(resolution !== undefined ? { resolution } : {}),
+      ...(lastDuration !== undefined ? { lastDuration } : {}),
+      isMovie: raw.isMovie === true,
+      isComics: raw.isComics === true,
+      isNovel: raw.isNovel === true,
+    }),
+  };
+}
+
+export function sanitizeLocalWatchLaterItem(
+  raw: unknown,
+  fallbackDate: number,
+): { item: watchLaterJSON; repaired: boolean } | null {
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.title !== 'string' || !raw.title.trim()) return null;
+  if (typeof raw.link !== 'string') return null;
+
+  const safeFallback =
+    isValidNumber(fallbackDate) && fallbackDate > 0 ? Math.trunc(fallbackDate) : Date.now();
+  let repaired = false;
+
+  const coerceString = (v: unknown): string => {
+    if (typeof v === 'string') return v;
+    repaired = true;
+    return '';
+  };
+
+  const rating = coerceString(raw.rating);
+  const releaseYear = coerceString(raw.releaseYear);
+  const thumbnailUrl = coerceString(raw.thumbnailUrl);
+
+  let date: number;
+  if (isValidNumber(raw.date) && raw.date > 0) {
+    date = Math.trunc(raw.date);
+  } else {
+    date = safeFallback;
+    repaired = true;
+  }
+
+  let genre: string[];
+  if (Array.isArray(raw.genre)) {
+    genre = raw.genre.map(g => String(g));
+  } else {
+    genre = [];
+    repaired = true;
+  }
+
+  return {
+    repaired,
+    item: normalizeWatchLaterFlags({
+      title: raw.title,
+      link: raw.link,
+      rating,
+      releaseYear,
+      thumbnailUrl,
+      date,
+      genre,
+      isMovie: raw.isMovie === true,
+      isComics: raw.isComics === true,
+      isNovel: raw.isNovel === true,
+    }),
+  };
 }
 
 function validateTombstones(raw: unknown): Record<string, number> {
@@ -297,7 +523,10 @@ function validateTombstones(raw: unknown): Record<string, number> {
   return out;
 }
 
-export function validateSyncPayload(raw: unknown): SyncPayloadV1 {
+function validateSyncPayloadInternal(
+  raw: unknown,
+  salvage: boolean,
+): { payload: SyncPayloadV1; repaired: boolean } {
   if (!isPlainObject(raw)) throw new Error('Payload sync bukan objek');
   if (raw.schemaVersion !== SYNC_SCHEMA_VERSION) {
     throw new Error('Versi skema sync tidak didukung');
@@ -306,7 +535,12 @@ export function validateSyncPayload(raw: unknown): SyncPayloadV1 {
   if (!isPlainObject(raw.sections)) throw new Error('Bagian data sync tidak lengkap');
 
   const { history, watchLater, searchHistory, settings } = raw.sections;
-  if (!isPlainObject(history) || !isPlainObject(watchLater) || !isPlainObject(searchHistory) || !isPlainObject(settings)) {
+  if (
+    !isPlainObject(history) ||
+    !isPlainObject(watchLater) ||
+    !isPlainObject(searchHistory) ||
+    !isPlainObject(settings)
+  ) {
     throw new Error('Struktur kategori sync tidak valid');
   }
   if (!isValidNumber(history.clearedAllAt) || !isPlainObject(history.items)) {
@@ -322,14 +556,22 @@ export function validateSyncPayload(raw: unknown): SyncPayloadV1 {
     throw new Error('Data pengaturan sync tidak valid');
   }
 
+  let repaired = false;
+  const savedAt = Math.trunc(raw.savedAt);
+
   const historyItems: Record<string, SyncHistoryEntry> = {};
   for (const [key, entry] of Object.entries(history.items)) {
     if (!isPlainObject(entry) || !isValidNumber(entry.updatedAt)) {
       throw new Error('Entri riwayat sync tidak valid');
     }
-    const item = validateHistoryItem(entry.item);
-    if (!item) throw new Error('Item riwayat sync tidak valid');
-    historyItems[key] = { item, updatedAt: Math.trunc(entry.updatedAt) };
+    const updatedAt = Math.trunc(entry.updatedAt);
+    const validated = validateHistoryItem(entry.item, {
+      salvage,
+      fallbackDate: updatedAt > 0 ? updatedAt : savedAt,
+    });
+    if (!validated) throw new Error('Item riwayat sync tidak valid');
+    if (validated.repaired) repaired = true;
+    historyItems[key] = { item: validated.item, updatedAt };
   }
 
   const wlItems: Record<string, SyncWatchLaterEntry> = {};
@@ -337,14 +579,23 @@ export function validateSyncPayload(raw: unknown): SyncPayloadV1 {
     if (!isPlainObject(entry) || !isValidNumber(entry.updatedAt)) {
       throw new Error('Entri tonton nanti sync tidak valid');
     }
-    const item = validateWatchLaterItem(entry.item);
-    if (!item) throw new Error('Item tonton nanti sync tidak valid');
-    wlItems[key] = { item, updatedAt: Math.trunc(entry.updatedAt) };
+    const updatedAt = Math.trunc(entry.updatedAt);
+    const validated = validateWatchLaterItem(entry.item, {
+      salvage,
+      fallbackDate: updatedAt > 0 ? updatedAt : savedAt,
+    });
+    if (!validated) throw new Error('Item tonton nanti sync tidak valid');
+    if (validated.repaired) repaired = true;
+    wlItems[key] = { item: validated.item, updatedAt };
   }
 
   const searchItems: Record<string, SyncSearchEntry> = {};
   for (const [key, entry] of Object.entries(searchHistory.items)) {
-    if (!isPlainObject(entry) || typeof entry.query !== 'string' || !isValidNumber(entry.updatedAt)) {
+    if (
+      !isPlainObject(entry) ||
+      typeof entry.query !== 'string' ||
+      !isValidNumber(entry.updatedAt)
+    ) {
       throw new Error('Entri riwayat pencarian sync tidak valid');
     }
     const trimmed = entry.query.trim();
@@ -356,7 +607,11 @@ export function validateSyncPayload(raw: unknown): SyncPayloadV1 {
   for (const settingKey of SYNC_SETTING_KEYS) {
     const entry = settings.values[settingKey];
     if (entry === undefined) continue;
-    if (!isPlainObject(entry) || typeof entry.value !== 'string' || !isValidNumber(entry.updatedAt)) {
+    if (
+      !isPlainObject(entry) ||
+      typeof entry.value !== 'string' ||
+      !isValidNumber(entry.updatedAt)
+    ) {
       throw new Error('Entri pengaturan sync tidak valid');
     }
     settingsValues[settingKey] = {
@@ -366,29 +621,43 @@ export function validateSyncPayload(raw: unknown): SyncPayloadV1 {
   }
 
   return {
-    schemaVersion: 1,
-    savedAt: Math.trunc(raw.savedAt),
-    sections: {
-      history: {
-        clearedAllAt: Math.trunc(history.clearedAllAt),
-        items: historyItems,
-        tombstones: validateTombstones(history.tombstones),
-      },
-      watchLater: {
-        clearedAllAt: Math.trunc(watchLater.clearedAllAt),
-        items: wlItems,
-        tombstones: validateTombstones(watchLater.tombstones),
-      },
-      searchHistory: {
-        clearedAllAt: Math.trunc(searchHistory.clearedAllAt),
-        items: searchItems,
-        tombstones: validateTombstones(searchHistory.tombstones),
-      },
-      settings: {
-        values: settingsValues,
+    repaired,
+    payload: {
+      schemaVersion: 1,
+      savedAt,
+      sections: {
+        history: {
+          clearedAllAt: Math.trunc(history.clearedAllAt),
+          items: historyItems,
+          tombstones: validateTombstones(history.tombstones),
+        },
+        watchLater: {
+          clearedAllAt: Math.trunc(watchLater.clearedAllAt),
+          items: wlItems,
+          tombstones: validateTombstones(watchLater.tombstones),
+        },
+        searchHistory: {
+          clearedAllAt: Math.trunc(searchHistory.clearedAllAt),
+          items: searchItems,
+          tombstones: validateTombstones(searchHistory.tombstones),
+        },
+        settings: {
+          values: settingsValues,
+        },
       },
     },
   };
+}
+
+export function validateSyncPayload(raw: unknown): SyncPayloadV1 {
+  return validateSyncPayloadInternal(raw, false).payload;
+}
+
+export function validateSyncPayloadWithRepair(raw: unknown): {
+  payload: SyncPayloadV1;
+  repaired: boolean;
+} {
+  return validateSyncPayloadInternal(raw, true);
 }
 
 export function createEmptySyncPayload(nowMs: number): SyncPayloadV1 {
@@ -457,11 +726,7 @@ function resolveHistoryWinner(a: SyncHistoryEntry, b: SyncHistoryEntry): SyncHis
   return a.item.link >= b.item.link ? a : b;
 }
 
-function pruneTombstone(
-  itemDelAt: number,
-  clearedAllAt: number,
-  nowServerMs: number,
-): boolean {
+function pruneTombstone(itemDelAt: number, clearedAllAt: number, nowServerMs: number): boolean {
   return itemDelAt > clearedAllAt && nowServerMs - itemDelAt <= TOMBSTONE_TTL_MS;
 }
 

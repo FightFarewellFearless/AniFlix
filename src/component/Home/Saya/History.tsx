@@ -134,20 +134,27 @@ function History(props: Props) {
   );
 
   const deleteHistory = useCallback(async (key: HistoryItemKey) => {
-    const keyOrder: HistoryItemKey[] = JSON.parse(
-      DatabaseManager.getSync('historyKeyCollectionsOrder') ?? '[]',
-    );
-    const keyIndex = keyOrder.findIndex(z => z === key);
-    if (keyIndex !== -1) {
-      keyOrder.splice(keyIndex, 1);
-      DatabaseManager.set('historyKeyCollectionsOrder', JSON.stringify(keyOrder));
-      DatabaseManager.delete(key);
-      HistoryDatabaseCache.delete(key);
-      const canonicalKey = canonicalKeyFromHistoryStorageKey(key);
-      if (canonicalKey) {
-        SyncService.recordHistoryDeletion(canonicalKey);
+    await DatabaseManager.mutate(async tx => {
+      let keyOrder: HistoryItemKey[] = [];
+      try {
+        const parsed = JSON.parse((await tx.get('historyKeyCollectionsOrder')) ?? '[]');
+        if (Array.isArray(parsed)) {
+          keyOrder = parsed as HistoryItemKey[];
+        }
+      } catch {
+        keyOrder = [];
       }
-    }
+      const keyIndex = keyOrder.findIndex(z => z === key);
+      if (keyIndex !== -1) {
+        keyOrder.splice(keyIndex, 1);
+        await tx.setBatch({ historyKeyCollectionsOrder: JSON.stringify(keyOrder) }, [key]);
+        HistoryDatabaseCache.delete(key);
+        const canonicalKey = canonicalKeyFromHistoryStorageKey(key);
+        if (canonicalKey) {
+          SyncService.recordHistoryDeletion(canonicalKey);
+        }
+      }
+    });
   }, []);
 
   const keyExtractor = useCallback((item: HistoryItemKey, _index: number) => item, []);
@@ -264,11 +271,21 @@ const RenderList = memo(function RenderList({
   const fetchItem = useCallback(() => {
     DatabaseManager.get(keyItem).then(value => {
       if (currentItem.current !== keyItem) return;
-      const historyDb = JSON.parse(value ?? '{}');
-      HistoryDatabaseCache.set(keyItem, historyDb);
-      // startTransition(() => {
-      setItem(historyDb);
-      // });
+      if (!value) {
+        HistoryDatabaseCache.delete(keyItem);
+        setItem(undefined);
+        return;
+      }
+      try {
+        const historyDb = JSON.parse(value) as HistoryJSON;
+        HistoryDatabaseCache.set(keyItem, historyDb);
+        // startTransition(() => {
+        setItem(historyDb);
+        // });
+      } catch {
+        HistoryDatabaseCache.delete(keyItem);
+        setItem(undefined);
+      }
     });
   }, [keyItem, setItem]);
   const currentFetchItem = useRef(fetchItem);
