@@ -38,13 +38,6 @@ jest.mock('react-native', () => ({
   Appearance: { setColorScheme: jest.fn() },
 }));
 
-jest.mock('expo-sqlite', () => ({
-  openDatabaseAsync: jest.fn(async () => ({
-    execAsync: jest.fn(async () => undefined),
-    closeAsync: jest.fn(async () => undefined),
-  })),
-}));
-
 jest.mock('expo-sqlite/kv-store', () => ({
   __esModule: true,
   default: {
@@ -82,6 +75,7 @@ jest.mock('expo-sqlite/kv-store', () => ({
   },
 }));
 
+import SQLiteKV from 'expo-sqlite/kv-store';
 import { DatabaseManager } from '../src/utils/DatabaseManager';
 import setHistory from '../src/utils/historyControl';
 import { SyncService } from '../src/utils/sync/syncService';
@@ -150,8 +144,10 @@ describe('DatabaseManager serialization & historyControl invariants', () => {
       ]);
       await DatabaseManager.flush();
 
-      // DatabaseManager write queue must prevent any overlapping SQLite writes.
+      // DatabaseManager write queue must prevent any overlapping SQLite writes and never open second connections.
       expect(mockWriteState.maxConcurrentWriteOps).toBe(1);
+      expect(SQLiteKV.multiSet).not.toHaveBeenCalled();
+      expect(SQLiteKV.multiRemove).not.toHaveBeenCalled();
 
       const saved = JSON.parse(mockStore.get('historyItem:Dandadan:false:false:false') || '{}');
       expect(typeof saved.date).toBe('number');

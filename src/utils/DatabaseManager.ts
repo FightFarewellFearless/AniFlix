@@ -1,6 +1,5 @@
 import { useFocusEffect } from '@react-navigation/native';
 import { EventEmitter } from 'expo';
-import { openDatabaseAsync } from 'expo-sqlite';
 import SQLiteKV from 'expo-sqlite/kv-store';
 import { useCallback, useRef, useState } from 'react';
 
@@ -26,39 +25,14 @@ export interface DatabaseTransaction {
 export class DatabaseManager {
   static #event = new EventEmitter<Record<string, (value: string) => void>>();
   static #writeQueue: Promise<void> = Promise.resolve();
-  static #walConfigured = false;
 
   static #enqueue<T>(task: () => Promise<T>): Promise<T> {
-    const next = this.#writeQueue.then(async () => {
-      await this.#ensureWal();
-      return task();
-    });
+    const next = this.#writeQueue.then(() => task());
     this.#writeQueue = next.then(
       () => undefined,
       () => undefined,
     );
     return next;
-  }
-
-  /**
-   * Enables WAL mode and busy_timeout on the underlying ExpoSQLiteStorage file so
-   * multiSet/multiRemove transactions (which open a second SQLite connection) never
-   * collide with concurrent reads or single-key writes via SQLITE_BUSY.
-   */
-  static async #ensureWal() {
-    if (this.#walConfigured) return;
-    this.#walConfigured = true;
-    try {
-      await SQLiteKV.getItem('historyKeyCollectionsOrder');
-      const db = await openDatabaseAsync('ExpoSQLiteStorage');
-      try {
-        await db.execAsync('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
-      } finally {
-        await db.closeAsync();
-      }
-    } catch {
-      // Ignore in environments without native expo-sqlite (e.g. Jest mocks / web).
-    }
   }
 
   static async #setInternal(key: string, value: string) {
@@ -71,6 +45,11 @@ export class DatabaseManager {
     this.#event.emit('valueChanged', key);
   }
 
+  /**
+   * Uses single-connection setItem/removeItem sequentially inside #writeQueue rather than
+   * multiSet/multiRemove (which open a second SQLite connection via withExclusiveTransactionAsync
+   * and can trigger SQLITE_BUSY against synchronous getItemSync reads on the primary connection).
+   */
   static async #setBatchInternal(entries: Record<string, string>, deleteKeys: string[] = []) {
     const keys = Object.keys(entries);
     let changedPairs: [string, string][] = [];
@@ -86,16 +65,11 @@ export class DatabaseManager {
       if (b === 'historyKeyCollectionsOrder') return -1;
       return 0;
     });
-    if (orderedPairs.length === 1) {
-      const [[key, value]] = orderedPairs;
+    for (const [key, value] of orderedPairs) {
       await SQLiteKV.setItem(key, value);
-    } else if (orderedPairs.length > 1) {
-      await SQLiteKV.multiSet(orderedPairs);
     }
-    if (deleteKeys.length === 1) {
-      await SQLiteKV.removeItem(deleteKeys[0]);
-    } else if (deleteKeys.length > 1) {
-      await SQLiteKV.multiRemove(deleteKeys);
+    for (const key of deleteKeys) {
+      await SQLiteKV.removeItem(key);
     }
     for (const [key] of orderedPairs) {
       this.#event.emit('valueChanged', key);
