@@ -1,3 +1,6 @@
+# v2.2.0-LTS_JS-23 (26-Desember-2026)
+## Diperbaiki
+- Memperbaiki banyak sekali masalah dan bug pada fitur sinkronisasi data antar perangkat
 # v2.2.0-LTS_JS-22 (25-Desember-2026)
 ## Diperbaiki
 - [Komiki] Cover komik error
