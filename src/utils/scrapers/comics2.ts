@@ -4,7 +4,7 @@ import cheerio from 'cheerio';
 import { runOnRuntimeAsync } from 'react-native-worklets';
 
 export const __ALIAS = 'komikindo';
-export const DOMAIN = __ALIAS + '.ch';
+export const DOMAIN = 's1.' + __ALIAS + '.ceo';
 const BASE_URL = `https://${DOMAIN}`;
 
 function normalizeUrl(url: string | undefined): string {
@@ -75,24 +75,25 @@ export async function getLatestComicsReleases2(
     });
     const results: LatestComicsRelease2[] = [];
 
-    $('.animepost').each((i, el) => {
+    $('article.k3-card').each((i, el) => {
       const $el = $(el);
 
-      const title = $el.find('.bigors .tt h3 a').text().trim();
-      const detailUrl = $el.find('.animposx > a').attr('href') || '';
+      const title = $el.find('.k3-copy h3 a').text().trim();
+      const detailUrl =
+        $el.find('a.k3-picture').attr('href') || $el.find('.k3-copy h3 a').attr('href') || '';
 
-      let thumbnailUrl = $el.find('.limit img').attr('src') || '';
-      if (thumbnailUrl.includes('data:image')) {
-        thumbnailUrl = $el.find('.limit img').attr('data-src') || '';
+      let thumbnailUrl = $el.find('.k3-pic img').attr('src') || '';
+      if (!thumbnailUrl || thumbnailUrl.includes('data:image')) {
+        thumbnailUrl = $el.find('.k3-pic img').attr('data-src') || '';
       }
 
-      const typeClass = $el.find('.limit span.typeflag').attr('class') || '';
+      const typeRaw = ($el.attr('data-kind') || $el.find('.k3-pill').text() || '').toLowerCase();
       let type: 'Manga' | 'Manhwa' | 'Manhua' = 'Manga';
-      if (typeClass.toLowerCase().includes('manhwa')) type = 'Manhwa';
-      else if (typeClass.toLowerCase().includes('manhua')) type = 'Manhua';
+      if (typeRaw.includes('manhwa')) type = 'Manhwa';
+      else if (typeRaw.includes('manhua')) type = 'Manhua';
 
-      const latestChapter = $el.find('.bigors .adds .lsch a').text().trim();
-      const updatedAt = $el.find('.bigors .adds .lsch .datech').text().trim();
+      const latestChapter = $el.find('.k3-by a.k3-ch').text().trim();
+      const updatedAt = $el.find('.k3-by .k3-time').text().trim();
 
       results.push({
         title,
@@ -124,7 +125,7 @@ export async function getComicsDetailFromUrl2(
       xmlMode: true,
     });
 
-    const infoRoot = $('.infoanime');
+    const infoRoot = $('.ks-profile');
 
     const title = infoRoot
       .find('.entry-title')
@@ -132,69 +133,84 @@ export async function getComicsDetailFromUrl2(
       .replace(/^Komik\s+/i, '')
       .trim();
 
-    const altTitle = infoRoot
-      .find('.infox .spe span')
+    const altTitle = $('.ks-facts span')
       .filter((_, el) => $(el).text().includes('Judul Alternatif:'))
       .text()
       .replace('Judul Alternatif:', '')
       .trim();
 
-    const statusRaw = infoRoot
-      .find('.infox .spe span')
-      .filter((_, el) => $(el).text().includes('Status:'))
-      .text()
-      .replace('Status:', '')
-      .trim();
-    const status = statusRaw.toLowerCase() === 'berjalan' ? 'Ongoing' : 'Tamat';
+    const statusRaw =
+      infoRoot.find('.ks-status').text().trim() ||
+      $('.ks-facts span')
+        .filter((_, el) => $(el).text().includes('Status:'))
+        .text()
+        .replace('Status:', '')
+        .trim();
+    const statusLower = statusRaw.toLowerCase();
+    const status = statusLower === 'berjalan' || statusLower === 'ongoing' ? 'Ongoing' : 'Tamat';
 
     const author =
-      infoRoot
-        .find('.infox .spe span')
+      infoRoot.find('.ks-credits').text().trim() ||
+      $('.ks-facts span')
         .filter((_, el) => $(el).text().includes('Pengarang:'))
         .text()
         .replace('Pengarang:', '')
-        .trim() || null;
+        .trim() ||
+      null;
 
-    const typeRaw = infoRoot
-      .find('.infox .spe span')
-      .filter((_, el) => $(el).text().includes('Jenis Komik:'))
-      .find('a')
-      .text()
-      .trim();
+    const typeRaw =
+      infoRoot.find('.ks-kicker a').first().text().trim() ||
+      $('.ks-facts span')
+        .filter((_, el) => $(el).text().includes('Jenis Komik:'))
+        .find('a')
+        .text()
+        .trim();
 
     let type: 'Manga' | 'Manhwa' | 'Manhua' = 'Manga';
     if (typeRaw.toLowerCase() === 'manhwa') type = 'Manhwa';
     if (typeRaw.toLowerCase() === 'manhua') type = 'Manhua';
 
-    const thumbnailUrl = infoRoot.find('.thumb img').attr('src') || '';
+    let thumbnailUrl =
+      infoRoot.find('.ks-volume img').attr('src') ||
+      infoRoot.find('.ks-cover img').attr('src') ||
+      '';
+    if (!thumbnailUrl || thumbnailUrl.includes('data:image')) {
+      thumbnailUrl =
+        infoRoot.find('.ks-volume img').attr('data-src') ||
+        infoRoot.find('.ks-cover img').attr('data-src') ||
+        '';
+    }
 
-    const theme =
-      infoRoot
-        .find('.infox .spe span')
-        .filter((_, el) => $(el).text().includes('Tema:'))
-        .find('a')
-        .map((_, el) => $(el).text().trim())
-        .toArray() || null;
-    const content =
-      infoRoot
-        .find('.infox .spe span')
-        .filter((_, el) => $(el).text().includes('Konten:'))
-        .find('a')
-        .map((_, el) => $(el).text().trim())
-        .toArray() || null;
-    const genresSet: Set<string> = new Set([...(theme ?? []), ...(content ?? [])]);
-    infoRoot.find('.infox .genre-info a').each((_, el) => {
-      genresSet.add($(el).text().trim());
+    const genresSet: Set<string> = new Set();
+    infoRoot.find('.ks-genres a').each((_, el) => {
+      const text = $(el).text().trim();
+      if (text) genresSet.add(text);
     });
+    $('.ks-facts span')
+      .filter((_, el) => {
+        const text = $(el).text();
+        return text.includes('Tema:') || text.includes('Konten:');
+      })
+      .find('a')
+      .each((_, el) => {
+        const text = $(el).text().trim();
+        if (text) genresSet.add(text);
+      });
     const genres = Array.from(genresSet);
 
-    const synopsis = $('#sinopsis .entry-content p').text().trim().replace(/\s+/g, ' ');
+    const synopsis =
+      $('#sinopsis p').text().trim().replace(/\s+/g, ' ') ||
+      infoRoot.find('.ks-intro p').text().trim().replace(/\s+/g, ' ');
 
     const chapters: { chapter: string; chapterUrl: string }[] = [];
     $('#chapter_list ul li').each((_, el) => {
       const $el = $(el);
       const link = $el.find('.lchx a');
-      const chapterTitle = link.text().trim();
+      const chapterTitle = link
+        .text()
+        .replace(/\s+/g, ' ')
+        .replace(/\s+UP$/i, '')
+        .trim();
       const chapterUrl = link.attr('href') || '';
 
       if (chapterTitle && chapterUrl) {
@@ -268,7 +284,8 @@ export async function getComicsReading2(
     const nextLink = navRoot.find('a[rel="next"]').attr('href') || undefined;
     const listLink = navRoot.find('a:has(.daftarch)').attr('href') || null;
 
-    let thumbnailUrl = $('.infoanime .thumb img').attr('src') || '';
+    let thumbnailUrl =
+      $('.thumb img').first().attr('src') || $('.infoanime .thumb img').attr('src') || '';
 
     return {
       title,
@@ -297,7 +314,8 @@ export async function getComicsReading2(
         const $parent = cheerio.load(parentData, {
           xmlMode: true,
         });
-        const thumb = $parent('.thumb img').attr('src') || '';
+        const thumb =
+          $parent('.ks-volume img').attr('src') || $parent('.thumb img').attr('src') || '';
         return thumb ? (thumb.startsWith('http') ? thumb : `${BASE_URL}${thumb}`) : '';
       });
     } catch (error) {
@@ -341,26 +359,26 @@ export async function comicsSearch2(query: string, signal?: AbortSignal): Promis
     });
     const results: ComicsSearch2[] = [];
 
-    $('.animepost').each((i, el) => {
+    $('article.k3-card').each((i, el) => {
       const $el = $(el);
 
-      const title = $el.find('.bigors .tt h3 a').text().trim();
-      const detailUrl = $el.find('.animposx > a').attr('href') || '';
+      const title = $el.find('.k3-copy h3 a').text().trim();
+      const detailUrl =
+        $el.find('a.k3-picture').attr('href') || $el.find('.k3-copy h3 a').attr('href') || '';
 
-      let thumbnailUrl = $el.find('.limit img').attr('src') || '';
+      let thumbnailUrl = $el.find('.k3-pic img').attr('src') || '';
       if (!thumbnailUrl || thumbnailUrl.includes('data:image')) {
-        thumbnailUrl = $el.find('.limit img').attr('data-src') || '';
+        thumbnailUrl = $el.find('.k3-pic img').attr('data-src') || '';
       }
 
-      const typeClass = $el.find('.limit span.typeflag').attr('class') || '';
+      const typeRaw = ($el.attr('data-kind') || $el.find('.k3-pill').text() || '').toLowerCase();
       let type: 'Manga' | 'Manhwa' | 'Manhua' = 'Manga';
-      if (typeClass.toLowerCase().includes('manhwa')) type = 'Manhwa';
-      else if (typeClass.toLowerCase().includes('manhua')) type = 'Manhua';
+      if (typeRaw.includes('manhwa')) type = 'Manhwa';
+      else if (typeRaw.includes('manhua')) type = 'Manhua';
 
-      const rating = $el.find('.rating i').text().trim();
-
-      const status = 'Unknown';
-      const latestChapter = '';
+      const rating = $el.find('.k3-score').text().trim();
+      const status = $el.find('.k3-kind').text().split('·')[0].trim() || 'Unknown';
+      const latestChapter = $el.find('.k3-by a.k3-ch').text().trim();
       const additionalInfo = rating ? `Rating: ${rating}` : '';
 
       results.push({

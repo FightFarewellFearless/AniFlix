@@ -19,7 +19,9 @@ const API_DOMAIN = 'v2.softdevices.my.id';
 export const BASE_URL = `https://${DOMAIN}`; // export needed for referer header
 const API_URL = `https://${API_DOMAIN}`;
 const IMAGE_COVER_BASE_URL = 'https://cover.softdevices.my.id/softkomik-cover';
-const CHAPTER_ENCRYPTION_KEY = 'nYTInq9MwR4pWa8yeXtu/2iO3t9nGP65WHpWEvqpEdU=';
+const DEFAULT_CHAPTER_ENCRYPTION_KEY =
+  '8671ddc37c4897a30978d9ecca3fb99719ce36614e479616ce087c9e0be3b877';
+let currentChapterEncryptionKey = DEFAULT_CHAPTER_ENCRYPTION_KEY;
 
 type Enumerate<N extends number, Acc extends number[] = []> = Acc['length'] extends N
   ? Acc[number]
@@ -262,6 +264,105 @@ interface ComicsDetailEncryptedPayload {
   chapterData: ChaptersData;
 }
 
+function tryDecryptJsonPayload<T>(encryptedPayload: string, key: string): T | null {
+  try {
+    const decrypted = CryptoJS.AES.decrypt(encryptedPayload, key).toString(CryptoJS.enc.Utf8);
+    if (!decrypted) return null;
+    return JSON.parse(decrypted) as T;
+  } catch {
+    return null;
+  }
+}
+
+async function extractScriptChunkSources(html: string): Promise<string[]> {
+  return runOnRuntimeAsync(aniflixruntime, () => {
+    'worklet';
+    return cheerio
+      .load(html, {
+        xmlMode: true,
+        decodeEntities: false,
+      })('script[src]')
+      .map((_, element) => element.attribs.src)
+      .get()
+      .filter(src => /\/_next\/static\/chunks\//.test(src));
+  });
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractCandidateEncryptionKeys(scriptText: string): string[] {
+  const candidates = new Set<string>();
+  const literalRegex = /AES\.decrypt\(\s*[^,]+,\s*["']([^"']{16,128})["']\s*\)/g;
+  let match: RegExpExecArray | null;
+  while ((match = literalRegex.exec(scriptText)) !== null) {
+    if (match[1]) candidates.add(match[1]);
+  }
+
+  const varRefRegex = /AES\.decrypt\(\s*[^,]+,\s*([A-Za-z_$][\w$]*)\s*\)/g;
+  const varNames = new Set<string>();
+  while ((match = varRefRegex.exec(scriptText)) !== null) {
+    if (match[1]) varNames.add(match[1]);
+  }
+
+  for (const varName of varNames) {
+    const assignRegex = new RegExp(
+      `(?:const|let|var|,)\\s*${escapeRegExp(varName)}\\s*=\\s*["']([^"']{16,128})["']`,
+      'g',
+    );
+    while ((match = assignRegex.exec(scriptText)) !== null) {
+      if (match[1]) candidates.add(match[1]);
+    }
+  }
+
+  return Array.from(candidates);
+}
+
+async function decryptPayloadFromHtml<T>(
+  encryptedPayload: string,
+  html: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  const cached = tryDecryptJsonPayload<T>(encryptedPayload, currentChapterEncryptionKey);
+  if (cached !== null) return cached;
+
+  const scriptSources = await extractScriptChunkSources(html);
+  const pageChunks = scriptSources
+    .filter(src => /\/_next\/static\/chunks\/pages\//.test(src) && !/\/pages\/_app-/.test(src))
+    .reverse();
+  const otherChunks = scriptSources
+    .filter(
+      src =>
+        !pageChunks.includes(src) &&
+        !/\/_next\/static\/chunks\/(?:polyfills|webpack|framework|main)-/.test(src),
+    )
+    .reverse();
+  const orderedChunks = [...pageChunks, ...otherChunks];
+
+  const triedKeys = new Set<string>([currentChapterEncryptionKey]);
+  for (const scriptSource of orderedChunks) {
+    const scriptUrl = new URL(scriptSource, BASE_URL).toString();
+    const scriptResponse = await fetch(scriptUrl, {
+      signal,
+      headers: { 'User-Agent': deviceUserAgent, Cookie },
+    });
+    if (!scriptResponse.ok) continue;
+    const scriptText = await scriptResponse.text();
+    for (const candidateKey of extractCandidateEncryptionKeys(scriptText)) {
+      if (triedKeys.has(candidateKey)) continue;
+      triedKeys.add(candidateKey);
+      const decrypted = tryDecryptJsonPayload<T>(encryptedPayload, candidateKey);
+      if (decrypted !== null) {
+        currentChapterEncryptionKey = candidateKey;
+        return decrypted;
+      }
+    }
+  }
+
+  throw new Error('Failed to decrypt payload');
+}
+
 async function getComicDetailPayloadFromUrl1(
   url: string,
   signal?: AbortSignal,
@@ -285,13 +386,7 @@ async function getComicDetailPayloadFromUrl1(
   if (typeof encryptedPayload !== 'string') {
     throw new Error('Failed to extract encrypted detail payload');
   }
-  const decryptedPayload = CryptoJS.AES.decrypt(encryptedPayload, CHAPTER_ENCRYPTION_KEY).toString(
-    CryptoJS.enc.Utf8,
-  );
-  if (!decryptedPayload) {
-    throw new Error('Failed to decrypt detail payload');
-  }
-  return JSON.parse(decryptedPayload) as ComicsDetailEncryptedPayload;
+  return decryptPayloadFromHtml<ComicsDetailEncryptedPayload>(encryptedPayload, data, signal);
 }
 
 export async function getComicsDetailFromUrl1(
@@ -381,17 +476,7 @@ interface Rating {
 }
 
 async function getChapterImageId(html: string, signal?: AbortSignal): Promise<string> {
-  const scriptSources = await runOnRuntimeAsync(aniflixruntime, () => {
-    'worklet';
-    return cheerio
-      .load(html, {
-        xmlMode: true,
-        decodeEntities: false,
-      })('script[src]')
-      .map((_, element) => element.attribs.src)
-      .get()
-      .filter(src => /\/_next\/static\/chunks\//.test(src));
-  });
+  const scriptSources = await extractScriptChunkSources(html);
 
   let fallbackImageId: string | undefined;
   for (const scriptSource of scriptSources) {
@@ -451,14 +536,11 @@ export async function getComicsReading1(
   if (typeof htmlEncryptedPayload !== 'string') {
     throw new Error('Failed to extract encrypted chapter HTML payload');
   }
-  const htmlDecryptedPayload = CryptoJS.AES.decrypt(
+  const htmlPayload = await decryptPayloadFromHtml<ComicsReadingPayload>(
     htmlEncryptedPayload,
-    CHAPTER_ENCRYPTION_KEY,
-  ).toString(CryptoJS.enc.Utf8);
-  if (!htmlDecryptedPayload) {
-    throw new Error('Failed to decrypt chapter HTML payload');
-  }
-  const htmlPayload = JSON.parse(htmlDecryptedPayload) as ComicsReadingPayload;
+    data,
+    signal,
+  );
   const htmlChapter = htmlPayload.data;
   const imageId = await getChapterImageId(data, signal);
   const nextDataResponse = await fetch(
@@ -473,13 +555,9 @@ export async function getComicsReading1(
   if (typeof encryptedPayload !== 'string') {
     throw new Error('Failed to extract encrypted chapter payload');
   }
-  const decryptedPayload = CryptoJS.AES.decrypt(encryptedPayload, CHAPTER_ENCRYPTION_KEY).toString(
-    CryptoJS.enc.Utf8,
-  );
-  if (!decryptedPayload) {
-    throw new Error('Failed to decrypt chapter payload');
-  }
-  const jsonPage = JSON.parse(decryptedPayload).data as ComicsReadingRawJSON;
+  const jsonPage = (
+    await decryptPayloadFromHtml<{ data: ComicsReadingRawJSON }>(encryptedPayload, data, signal)
+  ).data;
   const title = jsonPage.komik.title;
   const chapter = jsonPage.chapter;
   const detailData = await getComicDetailPayloadFromUrl1(
