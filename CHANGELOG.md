@@ -1,3 +1,6 @@
+# v2.2.0-LTS_JS-25 (29-Desember-2026)
+## Diperbaiki
+- [Komiku] Memperbaiki data komik
 # v2.2.0-LTS_JS-24 (26-Desember-2026)
 ## Diperbaiki
 - crash database prepare
