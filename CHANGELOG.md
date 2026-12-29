@@ -1,3 +1,6 @@
+# v2.2.0-LTS_JS-26 (30-Desember-2026)
+## Diperbaiki
+- Softkomik dan Komikindo Error
 # v2.2.0-LTS_JS-25 (29-Desember-2026)
 ## Diperbaiki
 - [Komiku] Memperbaiki data komik
