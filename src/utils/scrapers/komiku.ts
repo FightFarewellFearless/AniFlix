@@ -7,15 +7,128 @@ import { runOnRuntimeAsync } from 'react-native-worklets';
 import deviceUserAgent from '@utils/deviceUserAgent';
 
 export const __ALIAS = 'komiku';
-export const DOMAIN = __ALIAS + '.org';
+export const DOMAIN = __ALIAS + '.to';
 export const THUMBNAIL_DOMAIN = `thumbnail.${__ALIAS}.to`;
 const BASE_URL = `https://${DOMAIN}`;
-const API_URL = `https://api.${DOMAIN}`;
+const API_URL = `${BASE_URL}/api`;
+
+interface KomikuApiNamedEntity {
+  id?: number;
+  name?: string;
+  slug?: string;
+}
+
+interface KomikuApiThumbnail {
+  width?: number;
+  height?: number;
+  variants?: Record<string, string | undefined>;
+}
+
+interface KomikuApiChapterSummary {
+  id?: number;
+  number: number;
+  slug: string;
+  published_at?: string | null;
+  is_premium?: boolean;
+  page_count?: number;
+}
+
+interface KomikuApiListItem {
+  id?: number;
+  slug: string;
+  title: string;
+  thumbnail?: KomikuApiThumbnail | null;
+  status?: KomikuApiNamedEntity | null;
+  genres?: KomikuApiNamedEntity[] | null;
+  type?: KomikuApiNamedEntity | null;
+  latest_chapter?: KomikuApiChapterSummary | null;
+}
+
+interface KomikuApiDetail extends KomikuApiListItem {
+  alt_titles?: string[] | null;
+  synopsis?: string | null;
+  summary?: string | null;
+  age_rating?: number | null;
+  creator?: string | { name?: string | null } | null;
+  fields?: Record<string, string | null | undefined> | null;
+  terms?: {
+    tema?: KomikuApiNamedEntity[] | null;
+    tipe?: KomikuApiNamedEntity[] | null;
+    status?: KomikuApiNamedEntity[] | null;
+    genre?: KomikuApiNamedEntity[] | null;
+  } | null;
+}
+
+interface KomikuApiListResponse {
+  items?: KomikuApiListItem[];
+}
+
+interface KomikuApiDetailResponse {
+  comic?: KomikuApiDetail;
+}
+
+interface KomikuApiChaptersResponse {
+  redirect?: string | null;
+  chapters?: KomikuApiChapterSummary[];
+}
 
 function normalizeUrl(url: string) {
   'worklet';
   if (url === '') return url;
   return url.startsWith('http') ? url : `${BASE_URL}${url}`;
+}
+
+function extractThumbnailUrl(thumbnail?: KomikuApiThumbnail | null): string {
+  const variants = thumbnail?.variants;
+  if (!variants) return '';
+  for (const value of Object.values(variants)) {
+    if (typeof value === 'string' && value.trim() !== '') {
+      return value.trim();
+    }
+  }
+  return '';
+}
+
+function formatDate(isoDate?: string | null): string {
+  if (!isoDate) return 'Data tidak tersedia';
+  const date = new Date(isoDate);
+  if (Number.isNaN(date.getTime())) return 'Data tidak tersedia';
+  const day = String(date.getDate()).padStart(2, '0');
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const year = date.getFullYear();
+  return `${day}/${month}/${year}`;
+}
+
+function mapType(typeName?: string | null): KomikuDetail['type'] {
+  const normalized = typeName?.trim().toLowerCase();
+  if (normalized === 'manga') return 'Manga';
+  if (normalized === 'manhwa') return 'Manhwa';
+  if (normalized === 'manhua') return 'Manhua';
+  return 'Data tidak tersedia';
+}
+
+function mapListType(typeName?: string | null): LatestKomikuRelease['type'] {
+  const mapped = mapType(typeName);
+  return mapped === 'Data tidak tersedia' ? 'Manga' : mapped;
+}
+
+function mapStatus(statusName?: string | null): KomikuDetail['status'] {
+  const normalized = statusName?.trim().toLowerCase();
+  if (normalized === 'ongoing') return 'Ongoing';
+  if (normalized === 'completed' || normalized === 'end' || normalized === 'tamat') {
+    return 'End';
+  }
+  return 'Data tidak tersedia';
+}
+
+function extractMangaSlug(url: string): string | null {
+  const match = url.match(/\/manga\/([^/?#]+)/i);
+  if (!match?.[1]) return null;
+  try {
+    return decodeURIComponent(match[1]).replace(/\/+$/, '').trim() || null;
+  } catch {
+    return match[1].replace(/\/+$/, '').trim() || null;
+  }
 }
 
 export interface LatestKomikuRelease {
@@ -32,46 +145,29 @@ export async function getLatestKomikuReleases(
   page: number = 1,
   signal?: AbortSignal,
 ): Promise<LatestKomikuRelease[]> {
-  const response = await fetch(`${API_URL}/manga/page/${page}/`, {
+  const response = await fetch(`${API_URL}/comics?page=${page}`, {
     headers: { 'User-Agent': deviceUserAgent },
     signal,
   });
-  const data = await response.text();
-  return await runOnRuntimeAsync(aniflixruntime, () => {
-    'worklet';
-    const $ = cheerio.load(data);
-    const list = $('div.bge');
-    return list
-      .map((i, el) => {
-        const listItem = $(el);
-        const title = listItem.find('div.kan h3').text().trim();
-        const thumbnailUrl = listItem.find('img').attr('src') || '';
-        const detailUrl = listItem.find('a').attr('href') || '';
-        const type = listItem.find('div.tpe1_inf b').text().trim() as LatestKomikuRelease['type'];
-        const latestChapter = listItem.find('div.new1').eq(1).find('span').eq(1).text().trim();
-        const concept = listItem
-          .find('div.tpe1_inf')
-          .clone()
-          .find('b')
-          .remove()
-          .end()
-          .text()
-          .trim();
-        const shortDescription = listItem.find('div.kan p').text().trim();
-        const additionalInfo = listItem.find('span.judul2').text().trim();
-        return {
-          title,
-          thumbnailUrl: normalizeUrl(thumbnailUrl),
-          detailUrl: normalizeUrl(detailUrl),
-          type,
-          latestChapter,
-          concept,
-          shortDescription,
-          additionalInfo,
-        };
-      })
-      .toArray();
-  });
+  if (!response.ok) {
+    throw new Error(`Failed to fetch latest komiku releases: ${response.status}`);
+  }
+  const json = (await response.json()) as KomikuApiListResponse;
+  return (json.items ?? []).map(item => ({
+    title: item.title,
+    thumbnailUrl: extractThumbnailUrl(item.thumbnail),
+    detailUrl: `${BASE_URL}/manga/${item.slug}`,
+    type: mapListType(item.type?.name),
+    latestChapter: item.latest_chapter ? `Chapter ${item.latest_chapter.number}` : '',
+    concept: item.genres?.[0]?.name ?? '',
+    shortDescription: item.genres?.map(g => g.name).join(', ') ?? '',
+    additionalInfo: [
+      item.status?.name,
+      item.latest_chapter?.published_at ? formatDate(item.latest_chapter.published_at) : '',
+    ]
+      .filter(Boolean)
+      .join(' | '),
+  }));
 }
 
 export interface KomikuDetail {
@@ -97,71 +193,83 @@ export async function getKomikuDetailFromUrl(
   url: string,
   signal?: AbortSignal,
 ): Promise<KomikuDetail> {
-  const response = await fetch(url, { signal, headers: { 'User-Agent': deviceUserAgent } });
-  const data = await response.text();
-  return await runOnRuntimeAsync(aniflixruntime, () => {
-    'worklet';
-    const $ = cheerio.load(data, {
-      xmlMode: true,
-      decodeEntities: false,
-    });
-    const tableInfo = $('table.inftable tr')
-      .map((_i, el) => {
-        const row = $(el).find('td');
-        const key = row.eq(0).text().trim();
-        const value = row.eq(1).text().trim();
-        return { key, value };
-      })
-      .toArray();
-    const titleRaw = tableInfo.find(item => item.key === 'Judul:')?.value ?? 'Data tidak tersedia';
-    const title = he.decode(titleRaw);
-    const indonesianTitleRaw =
-      tableInfo.find(item => item.key === 'Judul Alternatif:')?.value ?? 'Data tidak tersedia';
-    const indonesianTitle = he.decode(indonesianTitleRaw);
-    const type =
-      (tableInfo.find(item => item.key === 'Tipe:')?.value as KomikuDetail['type']) ??
-      'Data tidak tersedia';
-    const author = tableInfo.find(item => item.key === 'Author:')?.value ?? 'Data tidak tersedia';
-    const status =
-      (tableInfo.find(item => item.key === 'Status:')?.value as KomikuDetail['status']) ??
-      'Data tidak tersedia';
-    const minAge = tableInfo.find(item => item.key === 'Rating:')?.value ?? 'Data tidak tersedia';
-    const concept = tableInfo.find(item => item.key === 'Tema:')?.value ?? 'Data tidak tersedia';
-    const readingDirection =
-      tableInfo.find(item => item.key === 'Cara Baca:')?.value ?? 'Data tidak tersedia';
-    const thumbnailUrl = $('.ims > img').attr('src') ?? '';
-    const genres = $('ul.genre > li')
-      .map((_i, el) => $(el).text().trim())
-      .toArray();
-    const synopsis = $('section#Sinopsis > p').text().trim();
-    const allChapterElements = $('table#Daftar_Chapter tr:has(td)').toArray();
-    const chapters = allChapterElements.map(el => {
-      const td = $(el);
-      const judulseries = td.find('.judulseries');
-      const chapterUrl = judulseries.find('a').attr('href');
-      return {
-        chapter: judulseries.text().trim(),
-        chapterUrl: normalizeUrl(chapterUrl ?? ''),
-        releaseDate: td.find('.tanggalseries').text().trim(),
-        views: td.find('.pembaca > i').text().trim(),
-      };
-    });
+  const headers = { 'User-Agent': deviceUserAgent };
+  let slug = extractMangaSlug(url);
+  let detailRes: Response | null = null;
 
-    return {
-      title,
-      indonesianTitle,
-      type,
-      author,
-      status,
-      minAge,
-      concept,
-      readingDirection,
-      thumbnailUrl,
-      genres,
-      synopsis,
-      chapters,
-    };
+  if (slug) {
+    detailRes = await fetch(`${API_URL}/comics/${encodeURIComponent(slug)}`, {
+      headers,
+      signal,
+    });
+  }
+
+  if (!slug || !detailRes || detailRes.status === 404) {
+    const redirectRes = await fetch(url, { headers, signal });
+    const resolvedSlug = extractMangaSlug(redirectRes.url);
+    if (resolvedSlug) {
+      slug = resolvedSlug;
+      detailRes = await fetch(`${API_URL}/comics/${encodeURIComponent(slug)}`, {
+        headers,
+        signal,
+      });
+    }
+  }
+
+  if (!slug || !detailRes || !detailRes.ok) {
+    throw new Error(`Failed to fetch komiku detail: ${detailRes?.status ?? 'invalid url'}`);
+  }
+
+  const chaptersRes = await fetch(`${API_URL}/comics/${encodeURIComponent(slug)}/chapters`, {
+    headers,
+    signal,
   });
+  if (!chaptersRes.ok) {
+    throw new Error(`Failed to fetch komiku chapters: ${chaptersRes.status}`);
+  }
+
+  const detailJson = (await detailRes.json()) as KomikuApiDetailResponse;
+  const chaptersJson = (await chaptersRes.json()) as KomikuApiChaptersResponse;
+  const comic = detailJson.comic;
+  if (!comic) {
+    throw new Error('Failed to fetch komiku detail: empty comic payload');
+  }
+
+  const rawAuthor =
+    (typeof comic.creator === 'string' ? comic.creator : comic.creator?.name) ??
+    comic.fields?.author ??
+    comic.fields?.pengarang;
+  const author = rawAuthor?.trim() || 'Data tidak tersedia';
+  const concept =
+    comic.terms?.tema
+      ?.map(t => t.name)
+      .filter(Boolean)
+      .join(', ') || 'Data tidak tersedia';
+  const genres = (comic.genres ?? comic.terms?.genre ?? [])
+    .map(g => g.name ?? '')
+    .filter(name => name !== '');
+  const chapters = [...(chaptersJson.chapters ?? [])].reverse().map(ch => ({
+    chapter: `Chapter ${ch.number}`,
+    chapterUrl: `${BASE_URL}/${comic.slug}-${ch.slug}`,
+    releaseDate: formatDate(ch.published_at),
+    views: '',
+  }));
+
+  return {
+    title: he.decode(comic.title || 'Data tidak tersedia'),
+    indonesianTitle: comic.alt_titles?.[0] ? he.decode(comic.alt_titles[0]) : 'Data tidak tersedia',
+    type: mapType(comic.type?.name ?? comic.terms?.tipe?.[0]?.name),
+    author,
+    status: mapStatus(comic.status?.name ?? comic.terms?.status?.[0]?.name),
+    minAge:
+      comic.age_rating && comic.age_rating > 0 ? `${comic.age_rating}+` : 'Data tidak tersedia',
+    concept,
+    readingDirection: 'Data tidak tersedia',
+    thumbnailUrl: extractThumbnailUrl(comic.thumbnail),
+    genres,
+    synopsis: (comic.synopsis || comic.summary || '').trim(),
+    chapters,
+  };
 }
 
 export interface KomikuReading {
@@ -175,51 +283,58 @@ export interface KomikuReading {
 }
 export async function getKomikuReading(url: string, signal?: AbortSignal): Promise<KomikuReading> {
   const response = await fetch(url, { signal, headers: { 'User-Agent': deviceUserAgent } });
+  if (!response.ok) {
+    throw new Error(`Failed to fetch komiku chapter: ${response.status}`);
+  }
   const data = await response.text();
   const res = await runOnRuntimeAsync(aniflixruntime, () => {
     'worklet';
-    const $ = cheerio.load(data, {
-      xmlMode: true,
-      decodeEntities: false,
+    const $ = cheerio.load(data);
+
+    let comicIssue: {
+      name?: string;
+      issueNumber?: string | number;
+      image?: string;
+    } | null = null;
+    $('script[type="application/ld+json"]').each((_i, el) => {
+      if (comicIssue) return;
+      const raw = $(el).html();
+      if (!raw) return;
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed['@type'] === 'ComicIssue') {
+          comicIssue = parsed;
+        }
+      } catch {
+        // Ignore malformed JSON-LD blocks
+      }
     });
-    const titleRaw = $('header > h1').text().trim() || 'Data tidak tersedia';
+
+    const issue = comicIssue as {
+      name?: string;
+      issueNumber?: string | number;
+      image?: string;
+    } | null;
+
+    const titleRaw = $('h1').first().text().trim() || issue?.name || 'Data tidak tersedia';
     const title = he.decode(titleRaw);
     const chapter =
-      $('div[data-chapter-title]').attr('data-chapter-title')?.trim() || 'Data tidak tersedia';
-    let thumbnailUrl = data.split("data[5] = '")[1]?.split("'")[0];
-    let failedThumbnail = false;
-    if (!thumbnailUrl) {
-      const coverUrl = data
-        .split('const data = [')[1]
-        ?.split('];')[0]
-        ?.split(',')
-        .filter(a => a.trim() !== '')
-        .at(-1)
-        ?.trim()
-        ?.replace(new RegExp('\'|"', 'g'), '');
-      if (!coverUrl) {
-        thumbnailUrl = data
-          .split(/thumbnail:\s*"/)[1]
-          ?.split('"')[0]
-          ?.replace(new RegExp('\\\\', 'g'), '');
-        if (!thumbnailUrl) {
-          failedThumbnail = true;
-          thumbnailUrl = '';
-        }
-      } else thumbnailUrl = coverUrl;
-    }
-    const releaseDate = $('time[property="datePublished"]').text().trim() || 'Data tidak tersedia';
-    const comicImages = $('div#Baca_Komik img')
-      .map((_i, el) => {
-        return $(el).attr('data-src');
-      })
-      .toArray();
-    const nextChapter = normalizeUrl(
-      $('svg[data-icon="caret-right"], svg.fa-caret-right').parent().attr('href') ?? '',
-    );
-    const prevChapter = normalizeUrl(
-      $('svg[data-icon="caret-left"], svg.fa-caret-left').parent().attr('href') ?? '',
-    );
+      issue?.issueNumber != null
+        ? `Chapter ${issue.issueNumber}`
+        : title.match(/Chapter\s+[\d.]+/i)?.[0] || 'Data tidak tersedia';
+    const thumbnailUrl =
+      issue?.image ||
+      $('meta[property="og:image"]').attr('content') ||
+      $('.chapter-cover img').first().attr('src') ||
+      '';
+    const failedThumbnail = !thumbnailUrl;
+    const releaseDate = $('time').first().text().trim() || 'Data tidak tersedia';
+    const comicImages = $('div[data-reader] section[data-chapter] img')
+      .map((_i, el) => $(el).attr('src') || $(el).attr('data-src') || '')
+      .toArray()
+      .filter(Boolean);
+    const nextChapter = normalizeUrl($('a[rel="next"]').first().attr('href') ?? '');
+    const prevChapter = normalizeUrl($('a[rel="prev"]').first().attr('href') ?? '');
 
     return {
       title,
@@ -252,42 +367,26 @@ export interface KomikuSearch {
   additionalInfo: string;
 }
 export async function komikuSearch(query: string, signal?: AbortSignal): Promise<KomikuSearch[]> {
-  const response = await fetch(`${API_URL}/?post_type=manga&s=${query}`, {
+  const response = await fetch(`${API_URL}/search?q=${encodeURIComponent(query)}`, {
     headers: { 'User-Agent': deviceUserAgent },
     signal,
   });
-  const data = await response.text();
-  return await runOnRuntimeAsync(aniflixruntime, () => {
-    'worklet';
-    const $ = cheerio.load(data);
-    const list = $('div.bge');
-    return list
-      .map((i, el) => {
-        const listItem = $(el);
-        const title = listItem.find('div.kan h3').text().trim();
-        const thumbnailUrl = listItem.find('img').attr('src') || '';
-        const detailUrl = listItem.find('a').attr('href') || '';
-        const type = listItem.find('div.tpe1_inf b').text().trim() as KomikuSearch['type'];
-        const latestChapter = listItem.find('div.new1').eq(1).find('span').eq(1).text().trim();
-        const concept = listItem
-          .find('div.tpe1_inf')
-          .clone()
-          .find('b')
-          .remove()
-          .end()
-          .text()
-          .trim();
-        const additionalInfo = listItem.find('div.kan p').text().trim();
-        return {
-          title,
-          thumbnailUrl: normalizeUrl(thumbnailUrl),
-          detailUrl: normalizeUrl(detailUrl),
-          type,
-          latestChapter,
-          concept,
-          additionalInfo,
-        };
-      })
-      .toArray();
-  });
+  if (!response.ok) {
+    throw new Error(`Failed to search komiku: ${response.status}`);
+  }
+  const json = (await response.json()) as KomikuApiListResponse;
+  return (json.items ?? []).map(item => ({
+    title: item.title,
+    thumbnailUrl: extractThumbnailUrl(item.thumbnail),
+    detailUrl: `${BASE_URL}/manga/${item.slug}`,
+    type: mapListType(item.type?.name),
+    latestChapter: item.latest_chapter ? `Chapter ${item.latest_chapter.number}` : '',
+    concept: item.genres?.[0]?.name ?? '',
+    additionalInfo: [
+      item.status?.name,
+      item.latest_chapter?.published_at ? formatDate(item.latest_chapter.published_at) : '',
+    ]
+      .filter(Boolean)
+      .join(' | '),
+  }));
 }
