@@ -20,7 +20,7 @@ export const BASE_URL = `https://${DOMAIN}`; // export needed for referer header
 const API_URL = `https://${API_DOMAIN}`;
 const IMAGE_COVER_BASE_URL = 'https://cover.softdevices.my.id/softkomik-cover';
 const DEFAULT_CHAPTER_ENCRYPTION_KEY =
-  '8671ddc37c4897a30978d9ecca3fb99719ce36614e479616ce087c9e0be3b877';
+  'fc6574bd79486853ccd2ef42576fe4bdaab095a490a5675bf1efa902a18007ee';
 let currentChapterEncryptionKey = DEFAULT_CHAPTER_ENCRYPTION_KEY;
 
 type Enumerate<N extends number, Acc extends number[] = []> = Acc['length'] extends N
@@ -264,7 +264,122 @@ interface ComicsDetailEncryptedPayload {
   chapterData: ChaptersData;
 }
 
+/* eslint-disable no-bitwise */
+function wordArrayToBytes(wordArray: CryptoJS.lib.WordArray): Uint8Array {
+  const { words, sigBytes } = wordArray;
+  const out = new Uint8Array(sigBytes);
+  for (let i = 0; i < sigBytes; i++) {
+    out[i] = (words[i >>> 2] >>> (24 - (i % 4) * 8)) & 0xff;
+  }
+  return out;
+}
+
+function bytesToWordArray(bytes: Uint8Array): CryptoJS.lib.WordArray {
+  const words: number[] = [];
+  for (let i = 0; i < bytes.length; i++) {
+    words[i >>> 2] = (words[i >>> 2] || 0) | (bytes[i] << (24 - (i % 4) * 8));
+  }
+  return CryptoJS.lib.WordArray.create(words, bytes.length);
+}
+
+function ghashMul(x: Uint8Array, y: Uint8Array): Uint8Array {
+  const z = new Uint8Array(16);
+  const v = new Uint8Array(y);
+  for (let i = 0; i < 128; i++) {
+    if ((x[i >> 3] & (0x80 >> (i & 7))) !== 0) {
+      for (let j = 0; j < 16; j++) z[j] ^= v[j];
+    }
+    const lsb = v[15] & 1;
+    for (let j = 15; j > 0; j--) {
+      v[j] = (v[j] >>> 1) | ((v[j - 1] & 1) << 7);
+    }
+    v[0] = v[0] >>> 1;
+    if (lsb) v[0] ^= 0xe1;
+  }
+  return z;
+}
+
+function aesEncryptBlock(keyWordArray: CryptoJS.lib.WordArray, blockBytes: Uint8Array): Uint8Array {
+  const cipher = CryptoJS.AES.encrypt(bytesToWordArray(blockBytes), keyWordArray, {
+    mode: CryptoJS.mode.ECB,
+    padding: CryptoJS.pad.NoPadding,
+  });
+  return wordArrayToBytes(cipher.ciphertext);
+}
+
+function tryDecryptAesGcmPayload<T>(encryptedPayload: string, key: string): T | null {
+  try {
+    const raw = wordArrayToBytes(CryptoJS.enc.Base64.parse(encryptedPayload));
+    if (raw.length < 28) return null;
+
+    const iv = raw.subarray(0, 12);
+    const ciphertext = raw.subarray(12, raw.length - 16);
+    const authTag = raw.subarray(raw.length - 16);
+
+    const keyWordArray = CryptoJS.SHA256(key);
+    const h = aesEncryptBlock(keyWordArray, new Uint8Array(16));
+
+    const j0 = new Uint8Array(16);
+    j0.set(iv, 0);
+    j0[15] = 1;
+
+    let tag: Uint8Array = new Uint8Array(16);
+    for (let off = 0; off < ciphertext.length; off += 16) {
+      const end = Math.min(off + 16, ciphertext.length);
+      for (let i = 0; i < end - off; i++) {
+        tag[i] ^= ciphertext[off + i];
+      }
+      tag = ghashMul(tag, h);
+    }
+
+    const cBits = ciphertext.length * 8;
+    const lenBlock = new Uint8Array(16);
+    const hi = Math.floor(cBits / 0x100000000);
+    const lo = cBits >>> 0;
+    lenBlock[8] = (hi >>> 24) & 0xff;
+    lenBlock[9] = (hi >>> 16) & 0xff;
+    lenBlock[10] = (hi >>> 8) & 0xff;
+    lenBlock[11] = hi & 0xff;
+    lenBlock[12] = (lo >>> 24) & 0xff;
+    lenBlock[13] = (lo >>> 16) & 0xff;
+    lenBlock[14] = (lo >>> 8) & 0xff;
+    lenBlock[15] = lo & 0xff;
+    for (let i = 0; i < 16; i++) tag[i] ^= lenBlock[i];
+    tag = ghashMul(tag, h);
+
+    const eJ0 = aesEncryptBlock(keyWordArray, j0);
+    let diff = 0;
+    for (let i = 0; i < 16; i++) {
+      diff |= tag[i] ^ eJ0[i] ^ authTag[i];
+    }
+    if (diff !== 0) return null;
+
+    const ctr = new Uint8Array(16);
+    ctr.set(iv, 0);
+    ctr[15] = 2;
+
+    const decrypted = CryptoJS.AES.decrypt(
+      CryptoJS.lib.CipherParams.create({ ciphertext: bytesToWordArray(ciphertext) }),
+      keyWordArray,
+      {
+        iv: bytesToWordArray(ctr),
+        mode: CryptoJS.mode.CTR,
+        padding: CryptoJS.pad.NoPadding,
+      },
+    );
+    const utf8 = decrypted.toString(CryptoJS.enc.Utf8);
+    if (!utf8) return null;
+    return JSON.parse(utf8) as T;
+  } catch {
+    return null;
+  }
+}
+/* eslint-enable no-bitwise */
+
 function tryDecryptJsonPayload<T>(encryptedPayload: string, key: string): T | null {
+  const gcmResult = tryDecryptAesGcmPayload<T>(encryptedPayload, key);
+  if (gcmResult !== null) return gcmResult;
+
   try {
     const decrypted = CryptoJS.AES.decrypt(encryptedPayload, key).toString(CryptoJS.enc.Utf8);
     if (!decrypted) return null;
@@ -312,6 +427,49 @@ function extractCandidateEncryptionKeys(scriptText: string): string[] {
       'g',
     );
     while ((match = assignRegex.exec(scriptText)) !== null) {
+      if (match[1]) candidates.add(match[1]);
+    }
+  }
+
+  if (scriptText.includes('AES-GCM') || scriptText.includes('crypto.subtle.decrypt')) {
+    const helperFnRegex =
+      /function\s+([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{[^}]{0,600}(?:AES-GCM|importKey)/g;
+    const helperNames = new Set<string>();
+    while ((match = helperFnRegex.exec(scriptText)) !== null) {
+      if (match[1]) helperNames.add(match[1]);
+    }
+
+    const helperVarNames = new Set<string>();
+    for (const helperName of helperNames) {
+      const callLiteralRegex = new RegExp(
+        `\\b${escapeRegExp(helperName)}\\(\\s*["']([^"']{16,128})["']\\s*\\)`,
+        'g',
+      );
+      while ((match = callLiteralRegex.exec(scriptText)) !== null) {
+        if (match[1]) candidates.add(match[1]);
+      }
+
+      const callVarRegex = new RegExp(
+        `\\b${escapeRegExp(helperName)}\\(\\s*([A-Za-z_$][\\w$]*)\\s*\\)`,
+        'g',
+      );
+      while ((match = callVarRegex.exec(scriptText)) !== null) {
+        if (match[1]) helperVarNames.add(match[1]);
+      }
+    }
+
+    for (const varName of helperVarNames) {
+      const assignRegex = new RegExp(
+        `(?:const|let|var|,)\\s*${escapeRegExp(varName)}\\s*=\\s*["']([^"']{16,128})["']`,
+        'g',
+      );
+      while ((match = assignRegex.exec(scriptText)) !== null) {
+        if (match[1]) candidates.add(match[1]);
+      }
+    }
+
+    const hex64Regex = /["']([0-9a-fA-F]{64})["']/g;
+    while ((match = hex64Regex.exec(scriptText)) !== null) {
       if (match[1]) candidates.add(match[1]);
     }
   }
