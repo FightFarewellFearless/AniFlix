@@ -1,3 +1,6 @@
+# v2.2.0-LTS_JS-27 (01-Januari-2027)
+## Diperbaiki
+- [Softkomik] Error gagal dekripsi payload
 # v2.2.0-LTS_JS-26 (30-Desember-2026)
 ## Diperbaiki
 - Softkomik dan Komikindo Error
